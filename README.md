@@ -1,3 +1,5 @@
+![tela banner](https://github.com/sfumato-ai/tela/raw/main/docs/assets/tela-banner-dark.png)
+
 # TelaUi
 
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 的轻量级本地 Web 控制台。零第三方 Node.js 依赖，提供可视化参数配置、实时渲染监控、成片库与素材管理、RefMod 烘焙及模型量化工作流。
