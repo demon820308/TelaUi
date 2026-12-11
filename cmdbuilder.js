@@ -1,0 +1,827 @@
+'use strict';
+const { PARAMS, QUANT_PARTS } = require('./schema');
+
+const BOOL_TRUE = (v) => v === true || v === 'true' || v === 'on' || v === 1 || v === '1';
+
+function isEmpty(v) {
+  return v === undefined || v === null || v === '' || (Array.isArray(v) && v.length === 0);
+}
+
+/** 数值比较：允许字符串形式 */
+function num(v) {
+  const n = typeof v === 'number' ? v : parseFloat(v);
+  return Number.isFinite(n) ? n : NaN;
+}
+
+function isImageExt(p) {
+  return /\.(png|jpe?g|webp)$/i.test(String(p || ''));
+}
+
+function isFlagToken(s) {
+  return typeof s === 'string' && /^--[a-zA-Z]|^-[a-zA-Z]$/.test(s);
+}
+
+function parseAudioWindowMs(spec) {
+  const m = /^(\d+(?:\.\d+)?)(ms|s)-(\d+(?:\.\d+)?)(ms|s)$/i.exec(String(spec || '').trim());
+  if (!m) return null;
+  const start = parseFloat(m[1]) * (m[2].toLowerCase() === 's' ? 1000 : 1);
+  const end = parseFloat(m[3]) * (m[4].toLowerCase() === 's' ? 1000 : 1);
+  if (!Number.isFinite(start) || !Number.isFinite(end) || start < 0 || start >= end) return null;
+  return { start, end };
+}
+
+/**
+ * 校验参数组合。返回 { errors: [], warnings: [] }。
+ * 依据 sfumato-ai/tela 0.5.19 原生校验与 Incompatible Flags Matrix。
+ */
+function validate(form, opts) {
+  const errors = [];
+  const warnings = [];
+  const f = form || {};
+  const caps = (opts && opts.capabilities) || {};
+
+  const frames = num(f.frames);
+  const isStill = frames === 1 || (f.outputExt && isImageExt(f.outputExt));
+  const hasShots = (Array.isArray(f.shots) && f.shots.length > 0) || !isEmpty(f.shotsPath);
+
+  if (hasShots) {
+    if (f.engineMode === 'resident') {
+      errors.push({ field: 'shots', msg: '--shots 多镜头故事板仅支持 CLI 模式（HUD / Cold Start），请切换推理方式' });
+    }
+    if (!isEmpty(f.prompt)) {
+      errors.push({ field: 'shots', msg: '--shots 多镜头故事板不能与 --prompt 同用' });
+    }
+    if (!isEmpty(f.input)) {
+      errors.push({ field: 'shots', msg: '--shots 不能与 -i 输入文件同用' });
+    }
+    if (/--request\b/.test(String(f.extraArgs || ''))) {
+      errors.push({ field: 'shots', msg: '--shots 不能与 --request 同用' });
+    }
+    if (Array.isArray(f.shots)) {
+      f.shots.forEach((sh, idx) => {
+        if (!sh || isEmpty(sh.prompt)) {
+          errors.push({ field: 'shots', msg: `第 ${idx + 1} 个镜头缺少 prompt` });
+        }
+        if (sh && !isEmpty(sh.frames) && !isEmpty(sh.seconds)) {
+          errors.push({ field: 'shots', msg: `第 ${idx + 1} 个镜头不能同时设置 frames 与 seconds` });
+        }
+      });
+    }
+  } else if (isEmpty(f.prompt) && f.scenario !== 'upscale') {
+    errors.push({ field: 'prompt', msg: '提示词不能为空' });
+  }
+
+  // frames 建议 17k+5
+  if (!Number.isNaN(frames) && frames > 1) {
+    if ((frames - 5) % 17 !== 0) {
+      const near = Math.max(5, Math.round((frames - 5) / 17) * 17 + 5);
+      warnings.push({
+        field: 'frames',
+        msg: `视频帧数建议为 17k+5（如 22、39、73、124、209、243），当前 ${frames} 会被 tela 内部取整。最接近：${near}`,
+      });
+    }
+  }
+
+  // 图片 checkpoint + 多帧
+  const ck = String(f.checkpoint || '');
+  if (/image/i.test(ck) && !Number.isNaN(frames) && frames > 1) {
+    errors.push({
+      field: 'frames',
+      msg: '图片专用模型没有时序与音频头，帧数必须为 1。请改用 --frames 1 并输出 .png/.jpg/.webp',
+    });
+  }
+
+  const refs = Array.isArray(f.refs) ? f.refs : [];
+  const imageRefs = refs.filter((r) => r && r.kind !== 'video' && r.kind !== 'audio');
+  const videoRefs = refs.filter((r) => r && r.kind === 'video');
+  const audioRefs = refs.filter((r) => r && r.kind === 'audio');
+  const refmods = Array.isArray(f.refmods) ? f.refmods.filter((m) => m && !isEmpty(m.name)) : [];
+
+  // frames=1 但带了视频类参考或关键帧
+  if (isStill) {
+    if (videoRefs.length > 0) errors.push({ field: 'refs', msg: '静帧（frames=1）不能使用参考视频；请改用多帧视频输出' });
+    if (!isEmpty(f.firstFrame) || !isEmpty(f.lastFrame)) {
+      errors.push({ field: 'frames', msg: '首尾帧关键帧需要多帧视频时间线（frames >= 5）' });
+    }
+  } else if (!Number.isNaN(frames) && frames > 0 && frames < 5) {
+    if (!isEmpty(f.firstFrame) || !isEmpty(f.lastFrame)) {
+      errors.push({ field: 'frames', msg: '首尾帧关键帧要求 frames >= 5' });
+    }
+  }
+
+  // --pins 与首尾帧索引冲突及边界校验
+  if (!isEmpty(f.pins)) {
+    if (isStill || (!Number.isNaN(frames) && frames > 0 && frames < 5)) {
+      errors.push({ field: 'pins', msg: '--pins 需要多帧视频生成（frames >= 5）' });
+    } else {
+      const tokens = String(f.pins).split(',').map((s) => s.trim()).filter((s) => s !== '');
+      if (imageRefs.length > 0 && tokens.length !== imageRefs.length) {
+        errors.push({ field: 'pins', msg: `--pins 项数（${tokens.length}）必须与参考图片数量（${imageRefs.length}）一致` });
+      }
+      const seenIdx = new Set();
+      let pinnedCount = 0;
+      for (const tok of tokens) {
+        if (tok.toLowerCase() === 'none') continue;
+        if (!/^\d+$/.test(tok)) {
+          errors.push({ field: 'pins', msg: `--pins 项「${tok}」无效，需为非负整数或 none` });
+          continue;
+        }
+        const idx = parseInt(tok, 10);
+        pinnedCount++;
+        if (!Number.isNaN(frames) && frames >= 5 && idx >= frames) {
+          errors.push({ field: 'pins', msg: `--pins 帧索引 ${idx} 超出范围 [0, ${frames - 1}]` });
+        }
+        if (seenIdx.has(idx)) {
+          errors.push({ field: 'pins', msg: `--pins 存在重复关键帧索引 ${idx}` });
+        }
+        seenIdx.add(idx);
+        if (idx === 0 && !isEmpty(f.firstFrame)) {
+          errors.push({ field: 'pins', msg: '--pins 索引 0 与首帧关键帧 --first-frame 冲突' });
+        }
+        if (!Number.isNaN(frames) && frames >= 5 && idx === frames - 1 && !isEmpty(f.lastFrame)) {
+          errors.push({ field: 'pins', msg: `--pins 索引 ${idx} 与尾帧关键帧 --last-frame 冲突` });
+        }
+      }
+      if (tokens.length > 0 && pinnedCount === 0) {
+        errors.push({ field: 'pins', msg: '--pins 全部为 none（所有参考图都未固定），请直接留空不要传 --pins' });
+      }
+    }
+  }
+
+  // audio forced / custom / 时间窗约束
+  if (f.audio === 'custom' && isEmpty(f.audioPath)) {
+    errors.push({ field: 'audioPath', msg: '指定音频文件模式需要填写音频文件路径' });
+  }
+  if (!isEmpty(f.audioWindow)) {
+    if (f.audio !== 'forced' && f.audio !== 'custom') {
+      errors.push({ field: 'audioWindow', msg: '音频时间窗仅对 forced 或指定音频路径有效' });
+    }
+    if (isStill || (!Number.isNaN(frames) && frames > 0 && frames < 5)) {
+      errors.push({ field: 'audioWindow', msg: '音频时间窗需要视频生成（frames >= 5）' });
+    }
+    if (!parseAudioWindowMs(f.audioWindow)) {
+      errors.push({ field: 'audioWindow', msg: '音频时间窗格式需为 START-END 并带 s 或 ms 单位（如 0.4s-2.8s 或 400ms-2800ms），且 start < end' });
+    }
+  }
+  if (f.audio === 'forced') {
+    if (videoRefs.length === 0 && audioRefs.length === 0 && isEmpty(f.canvas)) {
+      errors.push({ field: 'audio', msg: 'forced 需要恰好一条参考视频或音频作为原声来源；没有可用音轨，请改用 generate 或 none' });
+    }
+    if (audioRefs.length >= 2) {
+      errors.push({ field: 'audio', msg: '多条独立音频参考时不能用 forced（没有单一音轨可沿用），请改用 generate' });
+    }
+    if (videoRefs.length >= 2) {
+      errors.push({ field: 'audio', msg: '多段参考视频时不能用 forced，请改用 generate' });
+    }
+  }
+
+  // facefix / canvas / mask 约束
+  const isLatentCanvas = /\.safetensors$/i.test(String(f.canvas || '').trim());
+  if (isLatentCanvas && (!isEmpty(f.mask) || BOOL_TRUE(f.facefix))) {
+    errors.push({ field: 'canvas', msg: '隐空间画布 (.safetensors) 不能与 --mask 或 --facefix 同用' });
+  }
+  if (BOOL_TRUE(f.facefix)) {
+    if (isEmpty(f.canvas) || isEmpty(f.mask)) {
+      errors.push({ field: 'facefix', msg: 'FaceFix 需要同时提供画布和蒙版' });
+    }
+    if (BOOL_TRUE(f.remake) || !isEmpty(f.firstFrame) || !isEmpty(f.lastFrame) || !isEmpty(f.pins)) {
+      errors.push({ field: 'facefix', msg: 'FaceFix 不能与 remake、首尾帧或 --pins 同用' });
+    }
+  }
+
+  // denoise < 1 需要 canvas
+  const denoise = num(f.denoise);
+  if (!Number.isNaN(denoise) && denoise < 1 && isEmpty(f.canvas)) {
+    errors.push({ field: 'denoise', msg: '重绘强度小于 1.0 时必须提供画布' });
+  }
+  if (!isEmpty(f.mask) && isEmpty(f.canvas)) {
+    errors.push({ field: 'mask', msg: '蒙版需要配合画布使用' });
+  }
+
+  // steps 与 knots 互斥提示
+  if (!isEmpty(f.steps) && !isEmpty(f.knots)) {
+    warnings.push({ field: 'knots', msg: '--steps 与 --knots 互斥：tela 会以 --knots 为准并覆盖 --steps / --shift，建议只保留一项' });
+  }
+
+  // dwd-adapter 约束
+  if (!isEmpty(f.dwdAdapter)) {
+    if (!Number.isNaN(num(f.cfg)) && num(f.cfg) > 1.0) {
+      errors.push({ field: 'dwdAdapter', msg: 'pi-H3 DWD 直接解码蒸馏后的终步隐状态，要求 cfg = 1.0' });
+    }
+    const wf = num(f.windowFrames);
+    if (!Number.isNaN(wf) && wf > 0) {
+      errors.push({ field: 'dwdAdapter', msg: 'DWD 适配器不支持窗口化渲染；请去掉窗口帧数，或改用 --lora 方式加载适配器' });
+    }
+  }
+
+  // 窗口化约束
+  const windowFrames = num(f.windowFrames);
+  const windowed = !Number.isNaN(windowFrames) && windowFrames > 0;
+  const hasRefMask = !isEmpty(f.refMask) && String(f.refMask).trim().toLowerCase() !== 'off';
+  if (windowed) {
+    if (!Number.isNaN(num(f.cfg)) && num(f.cfg) > 1.0) {
+      errors.push({ field: 'cfg', msg: '窗口化渲染要求 cfg = 1.0（当前会被 tela 提前拒绝）' });
+    }
+    const ku = num(f.keyframeUntil);
+    if (!Number.isNaN(ku) && ku > 0 && (!isEmpty(f.firstFrame) || !isEmpty(f.lastFrame) || !isEmpty(f.pins))) {
+      errors.push({ field: 'keyframeUntil', msg: '窗口化渲染不支持 --keyframe-until > 0 与关键帧同用；请设为 0 或关闭窗口分窗' });
+    }
+    const blend = String(f.windowBlend || 'auto');
+    const multistep = ['res_multistep', 'dpmpp_2m', 'dpmpp_2m_sde', 'er_sde', 'dpmpp_3m_sde'];
+    if ((blend === 'average' || blend.startsWith('warmup')) && multistep.includes(String(f.sampler))) {
+      errors.push({
+        field: 'windowBlend',
+        msg: `${blend} 混合会破坏多步采样器的历史状态；请改用 pin，或换用 0 历史采样器（lcm / euler / piflow / res_2s / euler_ancestral）`,
+      });
+    }
+    if (['codec', 'pcrg'].includes(String(f.refTokens).split(':')[0])) {
+      errors.push({ field: 'refTokens', msg: '窗口化渲染的参考视频只能用 ref-tokens full' });
+    }
+    if (hasRefMask) {
+      errors.push({ field: 'refMask', msg: '窗口化渲染不支持 --ref-mask；请留空或设为 off' });
+    }
+    if (f.stepCache && f.stepCache !== 'off') {
+      warnings.push({ field: 'stepCache', msg: '窗口化渲染会自动禁用步缓存（tela 会打印 windowed_cache_disable）' });
+    }
+    if (f.refCache && f.refCache !== 'off') {
+      warnings.push({ field: 'refCache', msg: '窗口化渲染会自动禁用参考缓存' });
+    }
+  }
+
+  // 多视频 + pcrg / ref-mask
+  if (videoRefs.length >= 2 && String(f.refTokens || '').split(':')[0] === 'pcrg') {
+    errors.push({ field: 'refTokens', msg: '多段参考视频时不能用 pcrg；请改用 full 或 codec' });
+  }
+  if (videoRefs.length >= 2 && hasRefMask) {
+    errors.push({ field: 'refMask', msg: '多段参考视频时不支持 --ref-mask；请清空或设为 off' });
+  }
+
+  // ref-tokens 子参数范围
+  if (!isEmpty(f.refTokensDrop)) {
+    const drop = num(f.refTokensDrop);
+    if (Number.isNaN(drop) || drop <= 0 || drop >= 1) {
+      errors.push({ field: 'refTokensDrop', msg: '--ref-tokens :drop 必须在 (0, 1) 开区间内' });
+    }
+  }
+  if (!isEmpty(f.refTokensSigma)) {
+    const sig = num(f.refTokensSigma);
+    if (Number.isNaN(sig) || sig < 0 || sig > 1) {
+      errors.push({ field: 'refTokensSigma', msg: '--ref-tokens :sigma 必须在 [0, 1] 范围内' });
+    }
+  }
+
+  // remake 约束
+  if (BOOL_TRUE(f.remake)) {
+    if (imageRefs.length === 0 && refmods.length === 0) {
+      errors.push({ field: 'remake', msg: 'Viggle Remake 需要至少 1 张参考图或 1 个 RefMod' });
+    }
+    if (isStill || (!Number.isNaN(frames) && frames > 0 && frames < 5)) {
+      errors.push({ field: 'remake', msg: 'Viggle Remake 需要多帧视频（frames >= 5）' });
+    }
+    if (isEmpty(f.checkpoint)) {
+      errors.push({ field: 'checkpoint', msg: 'Viggle Remake 需要显式指定 --checkpoint（如 viggle_remake_swap_*）' });
+    }
+  }
+
+  // LoRA mode 与量化权重
+  const ckLower = ck.toLowerCase();
+  const preQuantized = /int4|nvfp4/.test(ckLower);
+  const loras = Array.isArray(f.loras) ? f.loras : [];
+  for (const l of loras) {
+    if (!l || isEmpty(l.file)) continue;
+    if (l.mode === 'fold' && preQuantized) {
+      errors.push({
+        field: 'loras',
+        msg: `fold 模式需要 INT8/BF16 基座模型；当前 checkpoint 是预量化权重，请把「${l.file}」改为 branch`,
+      });
+    }
+  }
+  if (preQuantized && f.quant && f.quant.dit === 'int8') {
+    errors.push({
+      field: 'quant',
+      msg: '当前 checkpoint 为预量化权重，dit 精度不能选 int8，请改为「自动」或对应的 w4a8 / w4a4 / nvfp4',
+    });
+  }
+  if (String(f.refTokens || '').split(':')[0] === 'codec') {
+    const hasRef = loras.some((l) => l && l.mode === 'ref');
+    if (!hasRef) {
+      errors.push({ field: 'refTokens', msg: 'codec 裁剪需要配套的 CodecOPSD :ref LoRA，请在 LoRA 列表中添加并把模式设为 ref' });
+    }
+  }
+
+  // refmod 强弱与副本范围校验
+  for (const m of refmods) {
+    if (!isEmpty(m.strength)) {
+      const s = num(m.strength);
+      if (Number.isNaN(s) || s < 0 || s > 1) {
+        errors.push({ field: 'refmods', msg: `--refmod「${m.name}」的强度必须在 [0, 1] 范围内` });
+      }
+    }
+    if (!isEmpty(m.copies)) {
+      const c = num(m.copies);
+      if (!Number.isInteger(c) || c < 1 || c > 10) {
+        errors.push({ field: 'refmods', msg: `--refmod「${m.name}」的副本数必须为 1~10 的整数` });
+      }
+    }
+  }
+
+  // upscaler 校验
+  if (f.upscaler === '__custom__' && isEmpty(f.upscalerPath)) {
+    errors.push({ field: 'upscalerPath', msg: '请选择或输入自定义放大器路径' });
+  }
+  if (!isEmpty(f.upscalerBatch)) {
+    const b = num(f.upscalerBatch);
+    if (!Number.isInteger(b) || b < 1 || (b - 1) % 4 !== 0) {
+      errors.push({ field: 'upscalerBatch', msg: '--upscaler :batch 必须为 4k+1（如 5 / 9 / 13 / 17）' });
+    }
+  }
+  if (f.upscaler && f.upscaler !== 'off' && f.scenario !== 'upscale') {
+    if (!Number.isNaN(frames) && frames === 1 && !isImageExt(f.outputExt || '')) {
+      warnings.push({ field: 'upscaler', msg: '静帧放大建议输出 .png 扩展名' });
+    }
+  }
+
+  // preview-scale 校验
+  if (!isEmpty(f.previewScale)) {
+    const ps = num(f.previewScale);
+    if (Number.isNaN(ps) || ps < 0.5 || ps > 4) {
+      errors.push({ field: 'previewScale', msg: '--preview-scale 必须在 [0.5, 4] 之间' });
+    }
+  }
+
+  // controlnet 互斥规则（探测支持时启用或参数存在时拦截）
+  if (!isEmpty(f.controlnet)) {
+    if (caps.controlnet === false) {
+      errors.push({ field: 'controlnet', msg: '当前本地 tela 版本未探测到 --controlnet 支持' });
+    }
+    if (isEmpty(f.controlVideo)) {
+      errors.push({ field: 'controlVideo', msg: '--controlnet 需要配套指定 --control-video' });
+    }
+    if (BOOL_TRUE(f.remake)) {
+      errors.push({ field: 'controlnet', msg: '--controlnet 不能与 --remake 同用' });
+    }
+    if (BOOL_TRUE(f.facefix)) {
+      errors.push({ field: 'controlnet', msg: '--controlnet 不能与 --facefix 同用' });
+    }
+    if (f.scenario === 'upscale') {
+      errors.push({ field: 'controlnet', msg: '--controlnet 不能用于纯超分模式' });
+    }
+  }
+
+  // 显存预算提醒
+  const vb = String(f.vramBudget || '');
+  if (vb === '12gb' || vb === '16gb' || vb === '24gb') {
+    warnings.push({ field: 'vramBudget', msg: '本机为 10GB 显存，12gb 档实测峰值约 11.41GiB 会溢出；建议用 8gb' });
+  }
+
+  return { errors, warnings };
+}
+
+/** 把 LoRA 条目拼成 --lora 的值 */
+function loraSpec(l) {
+  const parts = [String(l.file).trim()];
+  const s = l.strength;
+  if (s !== undefined && s !== null && s !== '' && !Number.isNaN(num(s))) parts.push(String(num(s)));
+  if (l.mode && l.mode !== 'none') {
+    if (parts.length === 1) parts.push('1.0');
+    parts.push(String(l.mode));
+  }
+  return parts.join(':');
+}
+
+/** 把 RefMod 条目拼成 --refmod 的值：name|path[:strength[:copies]] */
+function refmodSpec(m) {
+  const parts = [String(m.name).trim()];
+  const hasStr = !isEmpty(m.strength) && !Number.isNaN(num(m.strength));
+  const hasCop = !isEmpty(m.copies) && !Number.isNaN(num(m.copies));
+  if (hasCop) {
+    parts.push(hasStr ? String(num(m.strength)) : '1');
+    parts.push(String(Math.round(num(m.copies))));
+  } else if (hasStr) {
+    parts.push(String(num(m.strength)));
+  }
+  return parts.join(':');
+}
+
+/**
+ * 构建 tela render 的 argv（不含可执行文件本身）。
+ * 返回 { args: string[], pretty: string }
+ */
+function buildArgs(form, opts) {
+  const f = form || {};
+  const caps = (opts && opts.capabilities) || {};
+  const args = [];
+  const quants = [];
+
+  const push = (flag, value) => { args.push(flag, String(value)); };
+  const pushRepeat = (flag, values) => { for (const v of values) args.push(flag, String(v)); };
+
+  // ── 参考素材 → --ref ─────────────────────────────
+  if (Array.isArray(f.refs)) {
+    for (const r of f.refs) {
+      if (!r || isEmpty(r.path)) continue;
+      let spec = String(r.path);
+      if (!isEmpty(r.size)) spec += ':' + String(r.size).trim();
+      if (!isEmpty(r.window)) spec += ':w' + String(r.window).trim();
+      args.push('--ref', spec);
+    }
+  }
+
+  // ── RefMod → --refmod ───────────────────────────
+  if (Array.isArray(f.refmods)) {
+    const specs = f.refmods.filter((m) => m && !isEmpty(m.name)).map(refmodSpec);
+    pushRepeat('--refmod', specs);
+  }
+
+  // ── 多镜头故事板 → --shots ──────────────────────
+  const hasShotsPath = !isEmpty(f.shotsPath);
+  if (hasShotsPath) {
+    const sp = String(f.shotsPath).trim();
+    args.push('--shots', sp.startsWith('@') ? sp : `@${sp}`);
+  }
+
+  // ── 输入文件（超分场景）──────────────────────────
+  if (!isEmpty(f.input)) {
+    args.push('-i', String(f.input));
+  }
+
+  // ── 关键帧 / pins ────────────────────────────────
+  if (!isEmpty(f.firstFrame)) args.push('--first-frame', String(f.firstFrame));
+  if (!isEmpty(f.lastFrame)) args.push('--last-frame', String(f.lastFrame));
+  if (!isEmpty(f.pins)) args.push('--pins', String(f.pins));
+  if (!isEmpty(f.keyframeUntil)) args.push('--keyframe-until', String(f.keyframeUntil));
+  if (BOOL_TRUE(f.remake)) args.push('--remake', 'on');
+
+  // ── 音频 ─────────────────────────────────────────
+  const audioWin = !isEmpty(f.audioWindow) ? String(f.audioWindow).trim() : '';
+  if (f.audio === 'custom' && !isEmpty(f.audioPath)) {
+    const ap = String(f.audioPath).trim();
+    args.push('--audio', audioWin ? `${ap}:${audioWin}` : ap);
+  } else if (f.audio === 'forced') {
+    args.push('--audio', audioWin ? `forced:${audioWin}` : 'forced');
+  } else if (!isEmpty(f.audio) && f.audio !== 'custom') {
+    args.push('--audio', String(f.audio));
+  }
+
+  // ── 场景化参数 ───────────────────────────────────
+  const HANDLED = new Set([
+    'input', 'refs', 'refmods', 'loras', 'shots', 'shotsPath',
+    'audio', 'audioPath', 'audioWindow',
+    'firstFrame', 'lastFrame', 'pins', 'keyframeUntil', 'remake',
+    'refTokens', 'refTokensDrop', 'refTokensSigma', 'refCache', 'refCacheSteps',
+    'mask', 'maskInvert', 'maskGrow', 'maskFeather',
+    'upscaler', 'upscalerPath', 'upscalerScale', 'upscalerVae', 'upscalerQuant',
+    'upscalerDetail', 'upscalerInterval', 'upscalerColorFix', 'upscalerBatch',
+    'upscalerOverlap', 'upscalerTile', 'upscalerTileOverlap', 'upscalerNoise', 'upscalerSeed',
+    'controlnet', 'controlVideo', 'controlMask',
+    'quant', 'outputPath', 'outputExt', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
+  ]);
+
+  for (const [key, def] of Object.entries(PARAMS)) {
+    if (HANDLED.has(key)) continue;
+    if (key === 'prompt' && hasShotsPath) continue;
+    if (def.requiresCapability && !caps[def.requiresCapability]) continue;
+    if (!def.flag || def.flag.startsWith(':') || def.type === 'loras' || def.type === 'refs' || def.type === 'refmods') continue;
+
+    const raw = f[key];
+    if (isEmpty(raw)) continue;
+
+    // 条件显示的字段未启用时跳过
+    if (def.showIf && !showIfSatisfied(def.showIf, f)) continue;
+
+    if (def.type === 'toggle') {
+      if (def.noFlag) {
+        if (BOOL_TRUE(raw)) args.push(def.flag);
+        else if (raw === false || raw === 'off' || raw === 'false') args.push(def.flag + '=off');
+        continue;
+      }
+      if (BOOL_TRUE(raw)) args.push(def.flag, 'on');
+      else args.push(def.flag, 'off');
+      continue;
+    }
+
+    if (def.type === 'number') {
+      const n = num(raw);
+      if (Number.isNaN(n)) continue;
+      if (def.default !== undefined && !def.required && n === num(def.default) && key !== 'frames' && key !== 'seed') continue;
+      push(def.flag, n);
+      continue;
+    }
+
+    if (def.type === 'select' || def.type === 'vaeselect' || def.type === 'presetselect') {
+      if (def.default !== undefined && String(raw) === String(def.default)) continue;
+      push(def.flag, String(raw));
+      continue;
+    }
+
+    push(def.flag, String(raw));
+  }
+
+  // 采样方案为自动时，挂载 Pika LoRA 自动补全官方 6 步 sigma 表
+  if (
+    isEmpty(f.knots) &&
+    isEmpty(f.steps) &&
+    f.scheduleMode !== 'builtin' &&
+    Array.isArray(f.loras) &&
+    f.loras.some((l) => l && !isEmpty(l.file) && /pika/i.test(String(l.file)))
+  ) {
+    push('--knots', '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0');
+  }
+
+  // ── ControlNet（仅探测支持时输出）───────────────
+  if (caps.controlnet && !isEmpty(f.controlnet)) {
+    args.push('--controlnet', String(f.controlnet));
+    if (!isEmpty(f.controlVideo)) args.push('--control-video', String(f.controlVideo));
+    if (!isEmpty(f.controlMask)) args.push('--control-mask', String(f.controlMask));
+  }
+
+  // ── 参考 token 裁剪与缓存 ────────────────────────
+  if (!isEmpty(f.refTokens) && (f.refTokens !== 'full')) {
+    let rt = String(f.refTokens);
+    if (rt === 'codec' && !isEmpty(f.refTokensDrop)) {
+      rt += `:${num(f.refTokensDrop)}`;
+    } else if (rt === 'pcrg') {
+      if (!isEmpty(f.refTokensSigma)) {
+        const drop = !isEmpty(f.refTokensDrop) ? num(f.refTokensDrop) : 0.5;
+        rt += `:${drop}:${num(f.refTokensSigma)}`;
+      } else if (!isEmpty(f.refTokensDrop)) {
+        rt += `:${num(f.refTokensDrop)}`;
+      }
+    }
+    args.push('--ref-tokens', rt);
+  }
+  if (!isEmpty(f.refCache) && f.refCache !== 'off') {
+    let rc = String(f.refCache);
+    if (rc === 'dna' && !isEmpty(f.refCacheSteps)) {
+      rc = `dna:${Math.round(num(f.refCacheSteps))}`;
+    }
+    args.push('--ref-cache', rc);
+  }
+
+  // ── LoRA ─────────────────────────────────────────
+  if (Array.isArray(f.loras)) {
+    const preQuantized = /int4|nvfp4/.test(String(f.checkpoint || '').toLowerCase());
+    const specs = f.loras
+      .filter((l) => l && !isEmpty(l.file))
+      .map((l) => loraSpec(preQuantized && (!l.mode || l.mode === 'none') ? { ...l, mode: 'branch' } : l));
+    if (specs.length === 0 && f.lorasExplicitNone) {
+      args.push('--lora', 'none');
+    } else {
+      pushRepeat('--lora', specs);
+    }
+  } else if (f.loraNone) {
+    args.push('--lora', 'none');
+  }
+
+  // ── 量化 ─────────────────────────────────────────
+  const q = f.quant || {};
+  for (const [part, type] of Object.entries(q)) {
+    if (isEmpty(type)) continue;
+    if (!QUANT_PARTS[part]) continue;
+    if (!QUANT_PARTS[part].includes(String(type))) continue;
+    quants.push(`${part}=${type}`);
+  }
+  pushRepeat('--quant', quants);
+
+  // ── 超分修饰符 ───────────────────────────────────
+  const upBase = f.upscaler === '__custom__' ? String(f.upscalerPath || '').trim() : String(f.upscaler || '');
+  if (upBase && upBase !== 'off') {
+    let spec = upBase;
+    const sc = num(f.upscalerScale);
+    if (!Number.isNaN(sc) && sc !== 2) spec += `:x${sc}`;
+    if (!isEmpty(f.upscalerVae)) spec += `:vae=${String(f.upscalerVae).trim()}`;
+    if (f.upscalerQuant && f.upscalerQuant !== 'int8') spec += `:quant=${f.upscalerQuant}`;
+    if (!isEmpty(f.upscalerDetail)) spec += `:detail=${num(f.upscalerDetail)}`;
+    if (!isEmpty(f.upscalerInterval)) spec += `:interval=${Math.round(num(f.upscalerInterval))}`;
+    if (!isEmpty(f.upscalerColorFix)) spec += `:color-fix=${f.upscalerColorFix}`;
+    if (!isEmpty(f.upscalerBatch)) spec += `:batch=${Math.round(num(f.upscalerBatch))}`;
+    if (!isEmpty(f.upscalerOverlap)) spec += `:overlap=${Math.round(num(f.upscalerOverlap))}`;
+    if (!isEmpty(f.upscalerTile)) spec += `:tile=${Math.round(num(f.upscalerTile))}`;
+    if (!isEmpty(f.upscalerTileOverlap)) spec += `:tile-overlap=${Math.round(num(f.upscalerTileOverlap))}`;
+    if (!isEmpty(f.upscalerNoise)) spec += `:noise=${num(f.upscalerNoise)}`;
+    if (!isEmpty(f.upscalerSeed)) spec += `:seed=${Math.round(num(f.upscalerSeed))}`;
+    args.push('--upscaler', spec);
+  }
+
+  // ── 蒙版修饰符 ───────────────────────────────────
+  if (!isEmpty(f.mask)) {
+    let spec = String(f.mask);
+    if (BOOL_TRUE(f.maskInvert)) spec += ':invert';
+    if (!isEmpty(f.maskGrow) && num(f.maskGrow) !== 0) spec += `:grow=${num(f.maskGrow)}`;
+    if (!isEmpty(f.maskFeather) && num(f.maskFeather) !== 0) spec += `:feather=${num(f.maskFeather)}`;
+    args.push('--mask', spec);
+  }
+
+  // ── 附加参数 ─────────────────────────────────────
+  if (!isEmpty(f.extraArgs)) {
+    const extra = String(f.extraArgs).trim();
+    const tokens = tokenize(extra);
+    for (const t of tokens) args.push(t);
+  }
+
+  // ── 输出 ─────────────────────────────────────────
+  if (!isEmpty(f.outputPath)) {
+    args.push('-o', String(f.outputPath));
+  }
+
+  // ── 预览：hud 模式开启实时 HUD（默认 3x 缩放提高清晰度），否则关闭以输出干净日志 ─
+  if (!args.includes('--preview')) {
+    args.push('--preview', f.engineMode === 'hud' ? 'on' : 'off');
+  }
+  if (f.engineMode === 'hud' && !args.includes('--preview-scale')) {
+    args.push('--preview-scale', '3');
+  }
+
+  return { args, pretty: prettyArgs(args) };
+}
+
+function showIfSatisfied(showIf, f) {
+  const v = f[showIf.key];
+  if (showIf.is !== undefined) {
+    if (typeof showIf.is === 'boolean') return BOOL_TRUE(v) === showIf.is;
+    return String(v) === String(showIf.is);
+  }
+  if (showIf.notEmpty) return !isEmpty(v);
+  if (showIf.in) return showIf.in.includes(String(v));
+  if (showIf.notIn) return !showIf.notIn.includes(String(v));
+  return true;
+}
+
+/** 简易 shell 风格分词，支持引号 */
+function tokenize(s) {
+  const out = [];
+  let cur = '';
+  let quote = null;
+  for (let i = 0; i < s.length; i++) {
+    const ch = s[i];
+    if (quote) {
+      if (ch === quote) { quote = null; continue; }
+      cur += ch;
+      continue;
+    }
+    if (ch === '"' || ch === "'") { quote = ch; continue; }
+    if (/\s/.test(ch)) {
+      if (cur) { out.push(cur); cur = ''; }
+      continue;
+    }
+    cur += ch;
+  }
+  if (cur) out.push(cur);
+  return out;
+}
+
+/** 生成可读的等效命令（用于界面上的「命令预览」与复制） */
+function prettyArgs(args) {
+  const parts = [];
+  for (let i = 0; i < args.length; i++) {
+    const a = args[i];
+    if (isFlagToken(a)) {
+      const next = args[i + 1];
+      if (next !== undefined && !isFlagToken(next)) {
+        parts.push(`${a} ${quoteIfNeeded(next)}`);
+        i++;
+      } else {
+        parts.push(a);
+      }
+    } else {
+      parts.push(quoteIfNeeded(a));
+    }
+  }
+  return parts.join(' ');
+}
+
+function quoteIfNeeded(v) {
+  const s = String(v);
+  if (s === '') return '""';
+  if (/[\s"&|<>^%!]/.test(s)) return '"' + s.replace(/"/g, '\\"') + '"';
+  return s;
+}
+
+const VALID_RETENTIONS = new Set(['fully_preserved', 'partially_preserved', 'attribute_transfer', 'weak_reference']);
+
+function validateRefmod(form) {
+  const errors = [];
+  const warnings = [];
+  const f = form || {};
+  const refs = Array.isArray(f.refs) ? f.refs.filter((r) => r && !isEmpty(r.path)) : [];
+  if (refs.length === 0) {
+    errors.push({ field: 'refs', msg: 'tela refmod 至少需要 1 个参考素材 (--ref)' });
+  } else if (refs.length > 256) {
+    errors.push({ field: 'refs', msg: 'tela refmod 单次最多支持 256 个参考素材' });
+  }
+  for (const r of refs) {
+    if (!isEmpty(r.window)) {
+      errors.push({ field: 'refs', msg: 'tela refmod 的 --ref 不支持 :w<range> 窗口后缀' });
+    }
+  }
+  if (isEmpty(f.output)) {
+    errors.push({ field: 'output', msg: 'RefMod 输出名称或路径 (-o) 不能为空' });
+  } else if (String(f.output).includes('..')) {
+    errors.push({ field: 'output', msg: '输出路径不能包含 ..' });
+  }
+  if (!isEmpty(f.retention)) {
+    const raw = String(f.retention).trim();
+    if (!VALID_RETENTIONS.has(raw)) {
+      const n = num(raw);
+      if (Number.isNaN(n) || n < 0 || n > 1) {
+        errors.push({ field: 'retention', msg: '--retention 需为 0~1 的数值或 preset 预设名' });
+      }
+    }
+  }
+  if (!isEmpty(f.frames)) {
+    const fr = num(f.frames);
+    if (!Number.isInteger(fr) || fr < 0) errors.push({ field: 'frames', msg: '--frames 必须为 >= 0 的整数' });
+  }
+  if (!isEmpty(f.maxSeconds)) {
+    const ms = num(f.maxSeconds);
+    if (Number.isNaN(ms) || ms <= 0) errors.push({ field: 'maxSeconds', msg: '--max-seconds 必须大于 0' });
+  }
+  if (!isEmpty(f.dtype) && !['f32', 'f16', 'bf16'].includes(String(f.dtype))) {
+    errors.push({ field: 'dtype', msg: '--dtype 仅支持 f32 / f16 / bf16' });
+  }
+  return { errors, warnings };
+}
+
+function buildRefmodArgs(form) {
+  const f = form || {};
+  const args = [];
+  const refs = Array.isArray(f.refs) ? f.refs : [];
+  for (const r of refs) {
+    if (!r || isEmpty(r.path)) continue;
+    let spec = String(r.path).trim();
+    if (!isEmpty(r.size)) spec += ':' + String(r.size).trim();
+    args.push('--ref', spec);
+  }
+  if (!isEmpty(f.output)) args.push('-o', String(f.output).trim());
+  if (!isEmpty(f.name)) args.push('--name', String(f.name).trim());
+  if (!isEmpty(f.mask)) args.push('--mask', String(f.mask).trim());
+  if (!isEmpty(f.concept)) args.push('--concept', String(f.concept).trim());
+  if (!isEmpty(f.description)) args.push('--description', String(f.description).trim());
+  if (!isEmpty(f.retention)) args.push('--retention', String(f.retention).trim());
+  if (!isEmpty(f.maxSeconds)) args.push('--max-seconds', String(num(f.maxSeconds)));
+  if (!isEmpty(f.frames)) args.push('--frames', String(Math.round(num(f.frames))));
+  if (!isEmpty(f.size)) args.push('--size', String(f.size).trim());
+  if (!isEmpty(f.dtype)) args.push('--dtype', String(f.dtype).trim());
+  if (!isEmpty(f.models)) args.push('--models', String(f.models).trim());
+  if (!isEmpty(f.device) && num(f.device) !== 0) args.push('--device', String(Math.round(num(f.device))));
+  return { args, pretty: prettyArgs(args) };
+}
+
+function validateQuantize(form) {
+  const errors = [];
+  const warnings = [];
+  const f = form || {};
+  if (isEmpty(f.in)) errors.push({ field: 'in', msg: '请选择或输入待量化模型 (--in)' });
+  if (isEmpty(f.output)) errors.push({ field: 'output', msg: '请指定量化输出路径 (-o <out.safetensors>)' });
+  else if (String(f.output).includes('..')) errors.push({ field: 'output', msg: '输出路径不能包含 ..' });
+  if (!isEmpty(f.format) && !['int4', 'nvfp4'].includes(String(f.format))) {
+    errors.push({ field: 'format', msg: '--format 仅支持 int4 或 nvfp4' });
+  }
+  if (!isEmpty(f.hadamard) && !['none', '16'].includes(String(f.hadamard))) {
+    errors.push({ field: 'hadamard', msg: '--hadamard 仅支持 none 或 16' });
+  }
+  const loras = Array.isArray(f.loras) ? f.loras.filter((l) => l && !isEmpty(l.file)) : [];
+  if (loras.length > 0 && /qwen/i.test(String(f.in || ''))) {
+    errors.push({ field: 'loras', msg: 'Qwen-VL 文本编码器不支持 --lora 融合量化' });
+  }
+  if (String(f.format || 'nvfp4') === 'nvfp4' && isEmpty(f.actScales)) {
+    warnings.push({ field: 'actScales', msg: 'NVFP4 量化通常需要配套 --act-scales 激活缩放文件' });
+  }
+  return { errors, warnings };
+}
+
+function buildQuantizeArgs(form) {
+  const f = form || {};
+  const args = [];
+  if (!isEmpty(f.in)) args.push('--in', String(f.in).trim());
+  if (!isEmpty(f.output)) args.push('-o', String(f.output).trim());
+  if (!isEmpty(f.format)) args.push('--format', String(f.format).trim());
+  if (!isEmpty(f.actScales)) args.push('--act-scales', String(f.actScales).trim());
+  if (!isEmpty(f.hessians)) args.push('--hessians', String(f.hessians).trim());
+  if (!isEmpty(f.hadamard)) args.push('--hadamard', String(f.hadamard).trim());
+  if (Array.isArray(f.loras)) {
+    for (const l of f.loras) {
+      if (!l || isEmpty(l.file)) continue;
+      // tela quantize 会把 LoRA 直接折叠进量化权重，不接收 :branch
+      const s = !isEmpty(l.strength) && !Number.isNaN(num(l.strength)) ? `:${num(l.strength)}` : '';
+      args.push('--lora', String(l.file).trim() + s);
+    }
+  }
+  if (!isEmpty(f.models)) args.push('--models', String(f.models).trim());
+  if (!isEmpty(f.device) && num(f.device) !== 0) args.push('--device', String(Math.round(num(f.device))));
+  return { args, pretty: prettyArgs(args) };
+}
+
+module.exports = {
+  buildArgs,
+  validate,
+  buildRefmodArgs,
+  validateRefmod,
+  buildQuantizeArgs,
+  validateQuantize,
+  prettyArgs,
+  tokenize,
+  loraSpec,
+  refmodSpec,
+  parseAudioWindowMs,
+};

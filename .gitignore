@@ -1,0 +1,6 @@
+node_modules/
+.draft.json
+.jobs.json
+.*.tmp.*
+.agents/
+.yoyo/

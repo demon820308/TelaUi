@@ -1,0 +1,313 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>tela 控制台</title>
+<link rel="stylesheet" href="/style.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- 顶栏 -->
+  <header class="topbar">
+    <div class="brand">
+      <span class="logo" aria-hidden="true"></span>
+      <div>
+        <h1>tela 控制台</h1>
+        <p class="sub" id="buildInfo">加载中…</p>
+      </div>
+    </div>
+    <div class="sysinfo" id="sysInfo">
+      <div class="chip" id="chipGpu"><span class="dot"></span><span class="v">—</span></div>
+      <div class="chip" id="chipVram"><span class="k">显存</span><span class="v">—</span></div>
+      <div class="chip" id="chipRam"><span class="k">内存</span><span class="v">—</span></div>
+      <button type="button" class="chip chip-btn" id="chipQueue" title="点击管理任务队列"><span class="k">队列</span><span class="v">0</span></button>
+      <button class="btn ghost sm" id="btnRefresh" title="刷新系统状态">刷新</button>
+    </div>
+  </header>
+
+  <div class="studio">
+    <!-- 左侧：紧凑生成设置 -->
+    <aside class="settings-pane" id="mainPanel">
+      <div class="pane-head">
+        <h2>生成设置 <span>Render Settings</span></h2>
+        <button type="button" class="link-btn" id="btnRefreshModels">刷新模型</button>
+      </div>
+
+      <div class="settings-scroll">
+        <div class="engine-box">
+          <div class="sec-label">推理方式 <span>Engine Mode</span></div>
+          <div class="engine-row">
+            <select id="f_engineMode">
+              <option value="hud">实时预览 (CLI HUD)</option>
+              <option value="resident">常驻推理 (Resident)</option>
+              <option value="cold">独立进程 (Cold Start)</option>
+            </select>
+            <button type="button" class="btn sm hidden" id="btnStartResident" title="预热启动 tela serve 常驻进程">启动常驻</button>
+            <button type="button" class="btn sm hidden" id="btnFreeResident" title="调用 /free 热卸载显存并保留常驻进程" disabled>释放显存</button>
+            <button type="button" class="btn sm hidden" id="btnReleaseResident" title="终止 tela serve 常驻进程" disabled>停止进程</button>
+          </div>
+          <div class="mode-hint" id="engineDesc">显示 Tela 采样进度、显存和预览图。每次生成启动独立进程。</div>
+        </div>
+
+        <div class="sec-label">生成模式 <span>Video Mode</span></div>
+        <div class="mode-grid" id="scenarioGrid"></div>
+        <div class="mode-hint" id="scenarioDesc"></div>
+
+        <!-- 动态核心参数 + 折叠高级参数 -->
+        <form id="paramForm" autocomplete="off"></form>
+      </div>
+
+      <div class="settings-foot">
+        <div class="issues" id="issues"></div>
+        <pre class="cmd hidden" id="cmdPreview">tela render</pre>
+        <button type="button" class="btn generate-btn submit-btn" id="btnSubmit" title="快捷键 Ctrl + Enter">▶ 生成视频 <span>Generate</span></button>
+        <div class="foot-utils">
+          <button type="button" class="link-btn muted" id="btnToggleCmd">命令预览</button>
+          <button type="button" class="link-btn muted" id="btnCopyCmd">复制命令</button>
+          <button type="button" class="link-btn muted" id="btnReset">重置参数</button>
+        </div>
+        <div class="submit-hint" id="submitHint"></div>
+      </div>
+    </aside>
+
+    <!-- 右侧：生成监控主舞台 -->
+    <main class="monitor-pane">
+      <div class="pane-head">
+        <div class="mon-title">
+          <h2>生成监控 <span>Live Monitor</span></h2>
+          <nav class="view-tabs" role="tablist">
+            <button class="vtab active" data-tab="monitor" role="tab">实时监控</button>
+            <button class="vtab" data-tab="gallery" role="tab">成片库 <em id="cntGallery">0</em></button>
+            <button class="vtab" data-tab="uploads" role="tab">素材库 <em id="cntUploads">0</em></button>
+            <button class="vtab" data-tab="refmod" role="tab">RefMod <em id="cntRefmods">0</em></button>
+            <button class="vtab" data-tab="quantize" role="tab">模型量化</button>
+          </nav>
+        </div>
+        <span class="mon-badge idle" id="monStatusBadge">待机</span>
+      </div>
+
+      <!-- 视图 1：实时监控（默认主舞台） -->
+      <div class="mon-body" id="tab-monitor">
+        <div class="hero-stage" id="heroStage">
+          <div class="hero-empty" id="heroEmpty">
+            <p>暂无成片或运行中任务</p>
+            <span>在左侧设置参数并点击「开始生成」（或按 Ctrl + Enter）</span>
+          </div>
+        </div>
+
+        <div class="mon-progress">
+          <div class="mp-top">
+            <span class="mp-state" id="monPhase">待机</span>
+            <span class="mp-step" id="monStepInfo">—</span>
+          </div>
+          <div class="stepper" id="monStepper">
+            <div class="step" data-st="loading"><b>加载</b><span>Load</span></div>
+            <div class="step" data-st="encode"><b>编码</b><span>Encode</span></div>
+            <div class="step" data-st="sampling"><b>采样</b><span>Sample</span></div>
+            <div class="step" data-st="decode"><b>解码</b><span>Decode</span></div>
+            <div class="step" data-st="done"><b>保存</b><span>Save</span></div>
+          </div>
+          <div class="mp-bar"><i id="monBar" style="width:0%"></i></div>
+          <div class="mp-hw" id="monHw">等待任务启动…</div>
+        </div>
+
+        <div class="metric-grid" id="monMetrics">
+          <div class="mcard"><span>总耗时 <em>Wall Time</em></span><b id="mWall">—</b></div>
+          <div class="mcard"><span>编码 <em>Encoding</em></span><b id="mEncode">—</b></div>
+          <div class="mcard"><span>采样 <em>DiT Sampling</em></span><b id="mSample">—</b></div>
+          <div class="mcard"><span>解码 <em>Decoding</em></span><b id="mDecode">—</b></div>
+          <div class="mcard"><span>内部合计 <em>Engine Total</em></span><b id="mEngine">—</b></div>
+        </div>
+
+        <div class="mon-extra" id="monExtra"></div>
+        <div class="mon-acts">
+          <button type="button" class="btn sm" id="monReuse" disabled>复用此任务设置</button>
+          <button type="button" class="btn sm" id="monRerun" disabled>换种子重跑</button>
+          <a class="btn sm disabled" id="monDownload" download>下载成片</a>
+          <button type="button" class="btn ghost sm hidden" id="monCancel">取消任务</button>
+          <button type="button" class="link-btn" id="monLogs" disabled>完整日志 ↗</button>
+        </div>
+
+        <details class="mon-details" open>
+          <summary>实时日志 <span>Live Log</span></summary>
+          <pre class="log inline-log" id="monInlineLog"></pre>
+        </details>
+
+        <details class="mon-details">
+          <summary>执行命令 <span>Command</span></summary>
+          <pre class="cmd inline-cmd" id="monInlineCmd">tela render</pre>
+        </details>
+      </div>
+
+      <!-- 视图 2：成片库 -->
+      <div class="mon-body hidden" id="tab-gallery">
+        <div class="gallery-bar">
+          <span id="galleryCount">0 个文件</span>
+          <button class="btn ghost sm" id="btnRefreshGallery">刷新</button>
+        </div>
+        <div id="gallery" class="gallery"></div>
+        <div class="empty" id="galleryEmpty">
+          <p>成片目录为空</p>
+          <span id="galleryPath"></span>
+        </div>
+      </div>
+
+      <!-- 视图 4：素材库 -->
+      <div class="mon-body hidden" id="tab-uploads">
+        <div class="gallery-bar">
+          <span id="uploadsCount">0 个文件</span>
+          <label class="btn ghost sm">
+            上传素材
+            <input type="file" id="fileInput" multiple hidden accept="image/*,video/*,audio/*">
+          </label>
+        </div>
+        <div id="uploadList" class="upload-list"></div>
+        <div class="empty" id="uploadsEmpty">
+          <p>没有上传的素材</p>
+          <span>参考图、参考视频、音频会上传到这里，也可直接拖入窗口任意位置</span>
+        </div>
+      </div>
+
+      <!-- 视图 5：RefMod 管理与烘焙 -->
+      <div class="mon-body hidden" id="tab-refmod">
+        <div id="refmodPanel" class="tool-panel"></div>
+      </div>
+
+      <!-- 视图 6：模型量化 -->
+      <div class="mon-body hidden" id="tab-quantize">
+        <div id="quantizePanel" class="tool-panel"></div>
+      </div>
+    </main>
+  </div>
+
+  <!-- 底部全宽：任务历史表格 -->
+  <section class="history-section">
+    <div class="pane-head">
+      <h2>任务历史 <span>Job History</span> <em class="hist-cnt" id="cntJobs">0</em></h2>
+      <div class="hist-right">
+        <span class="hint" id="compareHint">勾选两个任务比较</span>
+        <button type="button" class="btn ghost sm hidden" id="btnClearCompare">清除对比</button>
+      </div>
+    </div>
+    <div class="compare-box hidden" id="compareBox"></div>
+    <div class="hist-table-wrap">
+      <table class="hist-table" id="histTable">
+        <thead>
+          <tr>
+            <th class="col-cmp">对照</th>
+            <th>任务 <span>Job</span></th>
+            <th>设置 <span>Settings</span></th>
+            <th class="num">总耗时 <span>Wall Time</span></th>
+            <th class="num">编码 <span>Encode</span></th>
+            <th class="num">采样 <span>DiT</span></th>
+            <th class="num">解码 <span>Decode</span></th>
+            <th class="col-act">操作</th>
+          </tr>
+        </thead>
+        <tbody id="jobList"></tbody>
+      </table>
+      <div class="empty" id="jobsEmpty">
+        <p>还没有任务</p>
+        <span>在上方设置好参数后点「生成视频」</span>
+      </div>
+    </div>
+  </section>
+
+  <!-- 任务详情与日志弹层 -->
+  <div class="modal hidden" id="jobModal">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+      <div class="modal-h">
+        <h3 id="modalTitle">任务详情</h3>
+        <button class="btn ghost sm" data-close aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="live-progress" id="modalLive">
+          <div class="lp-head">
+            <span id="modalPhase">准备中</span>
+            <span id="modalPct">0%</span>
+          </div>
+          <div class="lp-bar"><i id="modalBar" style="width:0%"></i></div>
+        </div>
+        <div class="kv" id="modalKv"></div>
+        <div class="stage-bars" id="modalStages"></div>
+        <div class="log-head">
+          <h4>完整日志</h4>
+          <label class="check"><input type="checkbox" id="logAutoScroll" checked> 自动滚动</label>
+        </div>
+        <pre class="log" id="modalLog"></pre>
+      </div>
+      <div class="modal-f">
+        <button class="btn ghost" id="modalReuse">复用参数</button>
+        <button class="btn ghost" id="modalRerun">换种子重跑</button>
+        <button class="btn ghost" id="modalCancel">取消任务</button>
+        <button class="btn ghost" id="modalCopy">复制命令</button>
+        <button class="btn danger" id="modalDelete">删除任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 成片预览弹层 -->
+  <div class="modal hidden" id="previewModal">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box wide" role="dialog" aria-modal="true">
+      <div class="modal-h">
+        <h3 id="previewTitle">预览</h3>
+        <button class="btn ghost sm" data-close aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body center" id="previewBody"></div>
+      <div class="modal-f">
+        <button class="btn danger" id="previewDelete">删除文件</button>
+        <a class="btn ghost" id="previewDownload" download>下载</a>
+        <button class="btn ghost" id="previewReuse">设为超分输入</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 任务队列管理弹层 -->
+  <div class="modal hidden" id="queueModal">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box" role="dialog" aria-modal="true" aria-labelledby="queueModalTitle">
+      <div class="modal-h">
+        <h3 id="queueModalTitle">任务队列管理</h3>
+        <button class="btn ghost sm" data-close aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body" id="queueModalBody"></div>
+      <div class="modal-f">
+        <button type="button" class="btn danger" id="btnClearQueue" disabled>清空排队</button>
+        <button type="button" class="btn ghost" data-close>关闭</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 删除历史任务确认弹层 -->
+  <div class="modal hidden" id="deleteJobModal">
+    <div class="modal-backdrop" data-close-del></div>
+    <div class="modal-box narrow" role="dialog" aria-modal="true" aria-labelledby="delJobTitle">
+      <div class="modal-h">
+        <h3 id="delJobTitle">删除历史任务</h3>
+        <button type="button" class="btn ghost sm" data-close-del aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body">
+        <p class="del-job-desc" id="delJobDesc"></p>
+        <div class="del-job-file hidden" id="delJobFile"></div>
+      </div>
+      <div class="modal-f">
+        <button type="button" class="btn ghost" data-close-del>取消</button>
+        <button type="button" class="btn ghost" id="btnDelRecordOnly">仅删除记录</button>
+        <button type="button" class="btn danger" id="btnDelWithFile">连同输出文件一起删除</button>
+      </div>
+    </div>
+  </div>
+
+  <div class="drop-overlay hidden" id="globalDrop">
+    <div class="drop-overlay-box">松开鼠标上传并加入参考素材</div>
+  </div>
+  <div class="toast-wrap" id="toasts" aria-live="polite"></div>
+</div>
+<script src="/app.js"></script>
+<script src="/studio-tools.js"></script>
+</body>
+</html>
