@@ -1334,7 +1334,21 @@ async function getStatus(force) {
   if (!force && statusCache.data && Date.now() - statusCache.at < STATUS_TTL) {
     return statusCache.data;
   }
-  const [r, capabilities] = await Promise.all([runDoctor(), detectCapabilities(force)]);
+  const [r, capabilities, smi] = await Promise.all([
+    runDoctor(),
+    detectCapabilities(force),
+    execQuick('nvidia-smi', ['--query-gpu=memory.total,memory.used,memory.free', '--format=csv,noheader,nounits'], 2000),
+  ]);
+  // Windows WDDM 下 tela doctor 的 CUDA 空闲显存偏高，优先用 nvidia-smi 物理已用显存覆盖
+  if (r.ok && r.data && r.data.gpu && smi.ok && smi.out) {
+    const lines = smi.out.split(/\r?\n/).map((s) => s.trim()).filter(Boolean);
+    const idx = Number.isInteger(r.data.gpu.device) ? r.data.gpu.device : 0;
+    const parts = (lines[idx] || lines[0] || '').split(',').map((s) => Number(s.trim()));
+    if (parts.length >= 2 && Number.isFinite(parts[0]) && Number.isFinite(parts[1]) && parts[0] > 0) {
+      r.data.gpu.vram_total_mb = parts[0];
+      r.data.gpu.vram_free_mb = Math.max(0, parts[0] - parts[1]);
+    }
+  }
   const assets = scanLocalAssets(r.ok ? r.data : null);
   const configInfo = {
     telaHome: cfg.TELA_HOME,

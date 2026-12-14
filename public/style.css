@@ -616,6 +616,8 @@ input[type=number] { font-variant-numeric: tabular-nums; }
 .btn.ghost { background: transparent; }
 .btn.danger { color: var(--err); border-color: rgba(229,100,109,.4); }
 .btn.danger:hover { background: rgba(229,100,109,.12); }
+.btn.cancel-btn { background: var(--err); border-color: var(--err); color: #fff; font-weight: 600; }
+.btn.cancel-btn:hover { background: #ef7780; border-color: #ef7780; }
 .btn.sm { padding: 4px 9px; font-size: 12px; }
 .btn.icon { padding: 3px 7px; min-width: 24px; }
 
