@@ -1175,7 +1175,7 @@ function readTemplates() {
   try {
     const raw = JSON.parse(fs.readFileSync(cfg.TEMPLATES_FILE, 'utf8'));
     if (!Array.isArray(raw)) return [];
-    return raw.filter((t) => t && typeof t === 'object' && t.id && t.name && t.snapshot);
+    return raw.filter((t) => t && typeof t === 'object' && t.id && (t.deleted || (t.name && t.snapshot)));
   } catch (_) {
     return [];
   }
@@ -1183,18 +1183,32 @@ function readTemplates() {
 
 function allTemplates() {
   const usage = readUsageMap();
-  const userList = readTemplates().map((t, i) => ({
-    ...t,
-    _order: i,
-    useCount: Number(usage[t.id]?.count || 0),
-    lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
-  }));
-  const builtinList = BUILTIN_TEMPLATES.map((t, i) => ({
-    ...t,
-    _order: i,
-    useCount: Number(usage[t.id]?.count || 0),
-    lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
-  }));
+  const rawList = readTemplates();
+  const builtinIds = new Set(BUILTIN_TEMPLATES.map((t) => t.id));
+  const overrideMap = new Map();
+  for (const t of rawList) {
+    if (builtinIds.has(t.id)) overrideMap.set(t.id, t);
+  }
+  const userList = rawList
+    .filter((t) => !builtinIds.has(t.id) && !t.deleted)
+    .map((t, i) => ({
+      ...t,
+      _order: i,
+      useCount: Number(usage[t.id]?.count || 0),
+      lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
+    }));
+  const builtinList = BUILTIN_TEMPLATES.reduce((acc, t, i) => {
+    const ov = overrideMap.get(t.id);
+    if (ov?.deleted) return acc;
+    const merged = ov ? { ...t, ...ov, builtin: true } : t;
+    acc.push({
+      ...merged,
+      _order: i,
+      useCount: Number(usage[t.id]?.count || 0),
+      lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
+    });
+    return acc;
+  }, []);
   return [...userList, ...builtinList]
     .sort((a, b) => {
       if (b.useCount !== a.useCount) return b.useCount - a.useCount;
@@ -1657,7 +1671,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // ── API: templates (用户模板) ──────────────────
+    // ── API: templates (用户与内置模板) ────────────
     if (pathname === '/api/templates' && method === 'GET') {
       return sendJson(res, 200, { ok: true, templates: allTemplates() });
     }
@@ -1669,17 +1683,19 @@ const server = http.createServer(async (req, res) => {
         return sendErr(res, 400, '模板参数必须是 JSON 对象');
       }
       const reqId = typeof body.id === 'string' ? body.id.trim() : '';
-      if (BUILTIN_TEMPLATES.some((t) => t.id === reqId)) {
-        return sendErr(res, 403, '内置模板不可覆盖，请另存为新模板');
-      }
       const list = readTemplates();
       const now = Date.now();
       const idx = reqId ? list.findIndex((t) => t.id === reqId) : -1;
+      const isBuiltin = !!(reqId && BUILTIN_TEMPLATES.some((t) => t.id === reqId));
       const scenario = typeof body.scenario === 'string' ? body.scenario.trim() : (body.snapshot.scenario || 't2v');
       let saved;
       if (idx >= 0) {
-        saved = { ...list[idx], name, scenario, snapshot: body.snapshot, updatedAt: now };
+        const { deleted: _deleted, ...rest } = list[idx];
+        saved = { ...rest, name, scenario, snapshot: body.snapshot, ...(isBuiltin ? { builtin: true } : {}), updatedAt: now };
         list[idx] = saved;
+      } else if (isBuiltin) {
+        saved = { id: reqId, name, scenario, snapshot: body.snapshot, builtin: true, createdAt: now, updatedAt: now };
+        list.unshift(saved);
       } else {
         const id = `tpl_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
         saved = { id, name, scenario, snapshot: body.snapshot, createdAt: now, updatedAt: now };
@@ -1692,7 +1708,9 @@ const server = http.createServer(async (req, res) => {
     const tplUseMatch = pathname.match(/^\/api\/templates\/([\w-]+)\/use$/);
     if (tplUseMatch && method === 'POST') {
       const id = tplUseMatch[1];
-      const exists = BUILTIN_TEMPLATES.some((t) => t.id === id) || readTemplates().some((t) => t.id === id);
+      const list = readTemplates();
+      const deletedBuiltin = list.some((t) => t.id === id && t.deleted);
+      const exists = !deletedBuiltin && (BUILTIN_TEMPLATES.some((t) => t.id === id) || list.some((t) => t.id === id && !t.deleted));
       if (!exists) return sendErr(res, 404, '模板不存在');
       const usage = readUsageMap();
       const prev = usage[id] || { count: 0, lastUsedAt: 0 };
@@ -1701,12 +1719,50 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, templates: allTemplates() });
     }
     const tplMatch = pathname.match(/^\/api\/templates\/([\w-]+)$/);
-    if (tplMatch && method === 'DELETE') {
-      if (BUILTIN_TEMPLATES.some((t) => t.id === tplMatch[1])) {
-        return sendErr(res, 403, '内置模板不可删除');
+    if (tplMatch && method === 'PATCH') {
+      const id = tplMatch[1];
+      const body = await readJson(req, 4 * 1024 * 1024);
+      const hasName = body && Object.prototype.hasOwnProperty.call(body, 'name');
+      const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 80) : '';
+      if (hasName && !name) return sendErr(res, 400, '模板名称不能为空');
+      const hasSnapshot = body && Object.prototype.hasOwnProperty.call(body, 'snapshot');
+      if (hasSnapshot && (!body.snapshot || typeof body.snapshot !== 'object' || Array.isArray(body.snapshot))) {
+        return sendErr(res, 400, '模板参数必须是 JSON 对象');
       }
       const list = readTemplates();
-      const next = list.filter((t) => t.id !== tplMatch[1]);
+      const now = Date.now();
+      const idx = list.findIndex((t) => t.id === id);
+      if (idx >= 0 && list[idx].deleted) return sendErr(res, 404, '模板不存在');
+      const bt = BUILTIN_TEMPLATES.find((t) => t.id === id);
+      if (idx < 0 && !bt) return sendErr(res, 404, '模板不存在');
+      const base = idx >= 0 ? list[idx] : { ...bt, builtin: true, createdAt: now };
+      const scenario = typeof body?.scenario === 'string' ? body.scenario.trim() : (hasSnapshot ? (body.snapshot.scenario || base.scenario) : base.scenario);
+      const saved = {
+        ...base,
+        ...(hasName ? { name } : {}),
+        ...(scenario ? { scenario } : {}),
+        ...(hasSnapshot ? { snapshot: body.snapshot } : {}),
+        ...(bt ? { builtin: true } : {}),
+        updatedAt: now,
+      };
+      if (idx >= 0) list[idx] = saved;
+      else list.unshift(saved);
+      list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      cfg.atomicWriteFileSync(cfg.TEMPLATES_FILE, JSON.stringify(list, null, 2), 'utf8');
+      return sendJson(res, 200, { ok: true, template: saved, templates: allTemplates() });
+    }
+    if (tplMatch && method === 'DELETE') {
+      const id = tplMatch[1];
+      const list = readTemplates();
+      const isBuiltin = BUILTIN_TEMPLATES.some((t) => t.id === id);
+      if (isBuiltin) {
+        if (list.some((t) => t.id === id && t.deleted)) return sendErr(res, 404, '模板不存在');
+        const next = list.filter((t) => t.id !== id);
+        next.push({ id, deleted: true, updatedAt: Date.now() });
+        cfg.atomicWriteFileSync(cfg.TEMPLATES_FILE, JSON.stringify(next, null, 2), 'utf8');
+        return sendJson(res, 200, { ok: true, templates: allTemplates() });
+      }
+      const next = list.filter((t) => t.id !== id);
       if (next.length === list.length) return sendErr(res, 404, '模板不存在');
       cfg.atomicWriteFileSync(cfg.TEMPLATES_FILE, JSON.stringify(next, null, 2), 'utf8');
       return sendJson(res, 200, { ok: true, templates: allTemplates() });

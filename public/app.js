@@ -35,6 +35,8 @@ const S = {
   accelProfiles: { tela: null },
   seedMode: 'random',
   templates: [],
+  activeTemplateId: null,
+  activeTemplateName: '',
   activeRail: null,
 };
 
@@ -150,6 +152,11 @@ function toast(msg, kind) {
 }
 
 async function api(url, opts) {
+  if (opts && opts.body && Object.prototype.toString.call(opts.body) === '[object Object]') {
+    const headers = new Headers(opts.headers || {});
+    if (!headers.has('Content-Type')) headers.set('Content-Type', 'application/json');
+    opts = { ...opts, headers, body: JSON.stringify(opts.body) };
+  }
   const r = await fetch(url, opts);
   const ct = r.headers.get('content-type') || '';
   let data = null;
@@ -216,6 +223,8 @@ function buildDraftPayload() {
     shots: S.shots,
     quant: S.quant,
     resCalc: S.resCalc,
+    activeTemplateId: S.activeTemplateId || null,
+    activeTemplateName: S.activeTemplateName || '',
   };
 }
 
@@ -295,8 +304,16 @@ function applySnapshot(d, skipRemoteDraft, opts) {
   if (Array.isArray(d.shots) && d.shots.length) S.shots = d.shots;
   if (d.quant && typeof d.quant === 'object') S.quant = d.quant;
   if (d.resCalc && typeof d.resCalc === 'object') S.resCalc = { ...S.resCalc, ...d.resCalc };
+  if (opts && Object.prototype.hasOwnProperty.call(opts, 'templateId')) {
+    S.activeTemplateId = opts.templateId || null;
+    S.activeTemplateName = opts.templateName || '';
+  } else if (Object.prototype.hasOwnProperty.call(d, 'activeTemplateId')) {
+    S.activeTemplateId = d.activeTemplateId || null;
+    S.activeTemplateName = d.activeTemplateName || '';
+  }
   S.touched = true;
   renderForm();
+  syncActiveTplUI();
   saveDraft(!!skipRemoteDraft);
   updatePreview();
   return true;
@@ -3296,6 +3313,9 @@ function bindGlobal() {
     S.openGroups = {};
     S.manualWindow = false;
     S.scheduleMode = '';
+    S.activeTemplateId = null;
+    S.activeTemplateName = '';
+    syncActiveTplUI();
     localStorage.removeItem(DRAFT_KEY);
     fetch('/api/draft', { method: 'DELETE' }).catch(() => {});
     applyScenario(S.scenario, true);
@@ -3611,13 +3631,33 @@ function toggleRightDrawer(tabId) {
   }
 }
 
+function syncActiveTplUI() {
+  const bar = $('#activeTplBar');
+  if (!bar) return;
+  const tpl = S.activeTemplateId ? S.templates.find((t) => t.id === S.activeTemplateId) : null;
+  const name = tpl ? tpl.name : S.activeTemplateName;
+  if (!S.activeTemplateId || !name) {
+    bar.classList.add('hidden');
+    bar.textContent = '';
+    return;
+  }
+  if (tpl && tpl.name !== S.activeTemplateName) S.activeTemplateName = tpl.name;
+  bar.classList.remove('hidden');
+  bar.innerHTML = `<span class="active-tpl-dot"></span><span class="active-tpl-label">当前模板</span><span class="active-tpl-name">${esc(name)}</span>`;
+}
+
 async function loadTemplates() {
   try {
     const r = await api('/api/templates');
     S.templates = Array.isArray(r.templates) ? r.templates : [];
+    syncActiveTplUI();
     if (S.activeRail === 'templates') renderTemplatesDrawer($('#drawerBody'));
   } catch (_) {}
 }
+
+$('#activeTplBar')?.addEventListener('click', () => {
+  if (S.activeRail !== 'templates') toggleRightDrawer('templates');
+});
 
 function tplSummary(tpl) {
   const s = tpl?.snapshot || {};
@@ -3644,29 +3684,32 @@ function hasTelaAccel(tpl) {
 }
 
 const TELA_ICON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
+const TPL_ICON_EDIT = '<svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 20h9"/><path d="M16.5 3.5a2.1 2.1 0 0 1 3 3L7 19l-4 1 1-4Z"/></svg>';
+const TPL_ICON_SAVE = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z"/><polyline points="17 21 17 13 7 13 7 21"/><polyline points="7 3 7 8 15 8"/></svg>';
+const TPL_ICON_DEL = '<svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><polyline points="3 6 5 6 21 6"/><path d="M19 6l-1 14a2 2 0 0 1-2 2H8a2 2 0 0 1-2-2L5 6"/><path d="M10 11v6"/><path d="M14 11v6"/></svg>';
 
 function renderTemplatesDrawer(body) {
   if (!body) return;
   const listHtml = S.templates.length
     ? S.templates.map((t) => {
+        const isActive = t.id === S.activeTemplateId;
         const prompt = (t.snapshot?.form?.prompt || '').trim();
         const telaBadge = hasTelaAccel(t)
           ? `<span class="tpl-tag tela" title="已启用 Tela 加速（Spark / CUDA Graph / SwiGLU）">${TELA_ICON}Tela</span>`
           : '';
-        const tags = telaBadge
+        const tags = (isActive ? '<span class="tpl-tag active">当前</span>' : '')
+          + telaBadge
           + (t.builtin ? '<span class="tpl-tag builtin">内置</span>' : '')
           + `<span class="tpl-tag">${esc(t.scenario || t.snapshot?.scenario || 't2v')}</span>`;
-        const acts = t.builtin
-          ? '<button type="button" class="btn sm primary" data-tpl-act="apply">应用</button>'
-          : '<button type="button" class="btn sm primary" data-tpl-act="apply">应用</button>'
-            + '<button type="button" class="btn sm ghost" data-tpl-act="update">覆盖</button>'
-            + '<button type="button" class="btn sm danger" data-tpl-act="del">删除</button>';
-        return `<div class="tpl-card" data-tpl="${esc(t.id)}"${prompt ? ` title="${esc(prompt)}"` : ''}>`
-          + `<div class="tpl-row"><span class="tpl-name" title="${esc(t.name)}">${esc(t.name)}</span><div class="tpl-acts">${acts}</div></div>`
+        const acts = `<button type="button" class="btn sm ${isActive ? 'ghost' : 'primary'}" data-tpl-act="apply">${isActive ? '重应用' : '应用'}</button>`
+          + `<button type="button" class="btn sm ghost tpl-act-icon" data-tpl-act="update" title="用当前设置修改此模板" aria-label="修改模板">${TPL_ICON_SAVE}</button>`
+          + `<button type="button" class="btn sm danger tpl-act-icon" data-tpl-act="del" title="删除模板" aria-label="删除模板">${TPL_ICON_DEL}</button>`;
+        return `<div class="tpl-card${isActive ? ' active' : ''}" data-tpl="${esc(t.id)}"${prompt ? ` title="${esc(prompt)}"` : ''}>`
+          + `<div class="tpl-row"><div class="tpl-title-wrap"><span class="tpl-name" title="${esc(t.name)}（双击可重命名）">${esc(t.name)}</span><button type="button" class="tpl-icon-btn" data-tpl-act="rename" title="重命名模板" aria-label="重命名模板">${TPL_ICON_EDIT}</button></div><div class="tpl-acts">${acts}</div></div>`
           + `<div class="tpl-row"><span class="tpl-meta">${esc(tplSummary(t))}</span><span class="tpl-tags">${tags}</span></div>`
           + `</div>`;
       }).join('')
-    : '<div class="empty"><p>暂无用户模板</p><span>可将左侧当前生成设置存为模板</span></div>';
+    : '<div class="empty"><p>暂无模板</p><span>可将左侧当前生成设置存为模板</span></div>';
 
   body.innerHTML = `<div class="tpl-save-bar">`
     + `<input type="text" id="tplNameInput" maxlength="80" placeholder="输入模板名称…">`
@@ -3684,6 +3727,12 @@ function renderTemplatesDrawer(body) {
         body: { name, scenario: S.scenario, snapshot: buildDraftPayload() },
       });
       S.templates = r.templates || [];
+      if (r.template) {
+        S.activeTemplateId = r.template.id;
+        S.activeTemplateName = r.template.name;
+        syncActiveTplUI();
+        saveDraft();
+      }
       renderTemplatesDrawer(body);
       toast(`已保存模板：${name}`, 'ok');
     } catch (e) { toast('保存失败：' + e.message, 'err'); }
@@ -3694,7 +3743,61 @@ function renderTemplatesDrawer(body) {
     if (e.key === 'Enter') { e.preventDefault(); saveNew(); }
   });
 
-  body.querySelector('.tpl-list').addEventListener('click', async (e) => {
+  const startRename = (card, tpl) => {
+    const wrap = card.querySelector('.tpl-title-wrap');
+    if (!wrap) return;
+    const input = document.createElement('input');
+    input.type = 'text';
+    input.className = 'tpl-rename-input';
+    input.maxLength = 80;
+    input.value = tpl.name;
+    wrap.replaceWith(input);
+    input.focus();
+    input.select();
+    let done = false;
+    const commit = async (save) => {
+      if (done) return;
+      done = true;
+      const nextName = input.value.trim();
+      if (!save || !nextName || nextName === tpl.name) {
+        renderTemplatesDrawer(body);
+        return;
+      }
+      try {
+        const r = await api(`/api/templates/${encodeURIComponent(tpl.id)}`, {
+          method: 'PATCH',
+          body: { name: nextName },
+        });
+        S.templates = r.templates || [];
+        if (S.activeTemplateId === tpl.id) {
+          S.activeTemplateName = nextName;
+          syncActiveTplUI();
+          saveDraft();
+        }
+        renderTemplatesDrawer(body);
+        toast(`已重命名为：${nextName}`, 'ok');
+      } catch (err) {
+        renderTemplatesDrawer(body);
+        toast('重命名失败：' + err.message, 'err');
+      }
+    };
+    input.addEventListener('keydown', (ev) => {
+      if (ev.key === 'Enter') { ev.preventDefault(); commit(true); }
+      else if (ev.key === 'Escape') { ev.preventDefault(); ev.stopPropagation(); commit(false); }
+    });
+    input.addEventListener('blur', () => commit(true));
+  };
+
+  const listEl = body.querySelector('.tpl-list');
+  listEl.addEventListener('dblclick', (e) => {
+    const nameEl = e.target.closest('.tpl-name');
+    if (!nameEl) return;
+    const card = nameEl.closest('[data-tpl]');
+    const tpl = S.templates.find((t) => t.id === card?.dataset.tpl);
+    if (tpl) startRename(card, tpl);
+  });
+
+  listEl.addEventListener('click', async (e) => {
     const btn = e.target.closest('[data-tpl-act]');
     if (!btn) return;
     const card = btn.closest('[data-tpl]');
@@ -3702,16 +3805,20 @@ function renderTemplatesDrawer(body) {
     if (!tpl) return;
     const act = btn.dataset.tplAct;
     if (act === 'apply') {
-      applySnapshot(tpl.snapshot, false, { builtin: !!tpl.builtin });
+      applySnapshot(tpl.snapshot, false, { builtin: !!tpl.builtin, templateId: tpl.id, templateName: tpl.name });
+      renderTemplatesDrawer(body);
       toast(`已应用模板：${tpl.name}`, 'ok');
       api(`/api/templates/${encodeURIComponent(tpl.id)}/use`, { method: 'POST' })
         .then((r) => {
           if (r && Array.isArray(r.templates)) {
             S.templates = r.templates;
+            syncActiveTplUI();
             if (S.activeRail === 'templates') renderTemplatesDrawer(body);
           }
         })
         .catch(() => {});
+    } else if (act === 'rename') {
+      startRename(card, tpl);
     } else if (act === 'update') {
       try {
         const r = await api('/api/templates', {
@@ -3719,13 +3826,24 @@ function renderTemplatesDrawer(body) {
           body: { id: tpl.id, name: tpl.name, scenario: S.scenario, snapshot: buildDraftPayload() },
         });
         S.templates = r.templates || [];
+        S.activeTemplateId = tpl.id;
+        S.activeTemplateName = tpl.name;
+        syncActiveTplUI();
+        saveDraft();
         renderTemplatesDrawer(body);
-        toast(`已更新模板：${tpl.name}`, 'ok');
-      } catch (err) { toast('更新失败：' + err.message, 'err'); }
+        toast(`已修改模板：${tpl.name}`, 'ok');
+      } catch (err) { toast('修改失败：' + err.message, 'err'); }
     } else if (act === 'del') {
+      if (!confirm(`确定要删除模板“${tpl.name}”吗？`)) return;
       try {
         const r = await api(`/api/templates/${encodeURIComponent(tpl.id)}`, { method: 'DELETE' });
         S.templates = r.templates || [];
+        if (S.activeTemplateId === tpl.id) {
+          S.activeTemplateId = null;
+          S.activeTemplateName = '';
+          syncActiveTplUI();
+          saveDraft();
+        }
         renderTemplatesDrawer(body);
         toast(`已删除模板：${tpl.name}`);
       } catch (err) { toast('删除失败：' + err.message, 'err'); }
