@@ -728,6 +728,7 @@ class JobManager extends EventEmitter {
     }
     this.jobs.delete(id);
     this._persist();
+    this.emit('job:removed', id);
     return { ok: true, deletedFiles, fileErrors };
   }
 

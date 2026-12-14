@@ -21,6 +21,7 @@ const S = {
   monitorJobId: null,
   activeJobId: null,
   es: null,
+  globalEs: null,
   outputs: [],
   uploads: [],
   previewFile: null,
@@ -180,6 +181,7 @@ async function init() {
   loadOutputs();
   loadUploads();
   loadJobs();
+  connectGlobalEvents();
   loadTemplates();
 
   setInterval(refreshStatus, 8000);
@@ -2237,6 +2239,53 @@ function reuseJob(j, randSeedAndRun) {
   schedulePreview();
   if (randSeedAndRun) submitJob();
   else toast('已复用任务参数', 'ok');
+}
+
+function connectGlobalEvents() {
+  if (S.globalEs) { try { S.globalEs.close(); } catch (e) {} }
+  const es = new EventSource('/api/events');
+  S.globalEs = es;
+  let opened = false;
+
+  es.addEventListener('open', () => {
+    if (opened) loadJobs();
+    opened = true;
+  });
+  es.addEventListener('job:created', (ev) => {
+    const j = JSON.parse(ev.data);
+    S.jobs.set(j.id, j);
+    const cur = S.jobs.get(S.monitorJobId);
+    const curBusy = cur && (cur.status === 'running' || cur.status === 'queued');
+    if (!curBusy && (j.status === 'running' || !S.monitorJobId)) {
+      S.monitorJobId = j.id;
+      attachStream(j.id);
+    }
+    renderJobs();
+    renderMonitor();
+  });
+  es.addEventListener('job:update', (ev) => {
+    const j = JSON.parse(ev.data);
+    S.jobs.set(j.id, j);
+    if (j.status === 'running') {
+      const cur = S.jobs.get(S.monitorJobId);
+      if (!cur || cur.status !== 'running') {
+        S.monitorJobId = j.id;
+        attachStream(j.id);
+      }
+    }
+    renderJobs();
+    if (S.monitorJobId === j.id) renderMonitor();
+  });
+  es.addEventListener('job:removed', (ev) => {
+    const { id } = JSON.parse(ev.data);
+    if (!S.jobs.delete(id)) return;
+    if (S.monitorJobId === id) {
+      const next = Array.from(S.jobs.values()).sort((a, b) => b.createdAt - a.createdAt)[0];
+      S.monitorJobId = next ? next.id : null;
+    }
+    renderJobs();
+    renderMonitor();
+  });
 }
 
 function attachStream(id) {

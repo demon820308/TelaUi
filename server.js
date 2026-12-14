@@ -2170,6 +2170,33 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, ok ? 200 : 400, { ok, error: ok ? undefined : '无法取消' });
     }
 
+    // ── API: 全局任务事件流（SSE）───────────────────
+    if (pathname === '/api/events' && method === 'GET') {
+      res.writeHead(200, {
+        'Content-Type': 'text/event-stream; charset=utf-8',
+        'Cache-Control': 'no-cache, no-transform',
+        Connection: 'keep-alive',
+        'X-Accel-Buffering': 'no',
+      });
+      const send = (event, data) => {
+        res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+      };
+      const onCreated = (job) => send('job:created', jobs.summary(job));
+      const onUpdate = (job) => send('job:update', jobs.summary(job));
+      const onRemoved = (id) => send('job:removed', { id });
+      jobs.on('job:created', onCreated);
+      jobs.on('job:update', onUpdate);
+      jobs.on('job:removed', onRemoved);
+      const ka = setInterval(() => res.write(': keepalive\n\n'), 15000);
+      req.on('close', () => {
+        clearInterval(ka);
+        jobs.off('job:created', onCreated);
+        jobs.off('job:update', onUpdate);
+        jobs.off('job:removed', onRemoved);
+      });
+      return;
+    }
+
     // ── API: SSE 事件流 ────────────────────────────
     m = pathname.match(/^\/api\/jobs\/([\w-]+)\/events$/);
     if (m && method === 'GET') {
