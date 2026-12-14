@@ -30,7 +30,86 @@ const S = {
   inlineLogJobId: null,
   targetDur: undefined,
   openGroups: {},
+  accelMode: 'tela',
+  accelProfiles: { tela: null },
+  seedMode: 'random',
+  templates: [],
+  activeRail: null,
 };
+
+const TELA_ACCEL_KEYS = [
+  'spark', 'sparkTopk', 'sparkWarmup', 'sparkReblockReuse',
+  'stepCache', 'stepCacheThresh', 'cudaGraph', 'swigluQuant',
+];
+const TELA_ACCEL_DEFAULTS = {
+  spark: true, sparkTopk: '', sparkWarmup: '', sparkReblockReuse: '',
+  stepCache: 'off', stepCacheThresh: '', cudaGraph: 'auto', swigluQuant: true,
+};
+const NORMAL_ACCEL_OFF = {
+  spark: false, sparkTopk: '', sparkWarmup: '', sparkReblockReuse: '',
+  stepCache: 'off', stepCacheThresh: '', cudaGraph: 'off', swigluQuant: false,
+};
+
+function pickTelaAccel(f) {
+  const out = {};
+  for (const k of TELA_ACCEL_KEYS) {
+    if (f && f[k] !== undefined) out[k] = f[k];
+  }
+  return out;
+}
+
+function pickSamplingState() {
+  return {
+    scheduleMode: S.scheduleMode || '',
+    steps: S.form.steps ?? '',
+    knots: S.form.knots ?? '',
+    sampler: S.form.sampler ?? '',
+    dwdAdapter: S.form.dwdAdapter ?? '',
+    cfg: S.form.cfg ?? '',
+    shift: S.form.shift ?? '',
+  };
+}
+
+function applySamplingState(st) {
+  if (!st) return;
+  S.scheduleMode = st.scheduleMode || '';
+  for (const k of ['steps', 'knots', 'sampler', 'dwdAdapter', 'cfg', 'shift']) {
+    if (st[k] !== undefined) S.form[k] = st[k];
+  }
+}
+
+function inferAccelMode(f) {
+  if (!f) return 'tela';
+  if (f.spark || (f.stepCache && f.stepCache !== 'off') || (f.cudaGraph && f.cudaGraph !== 'off') || f.swigluQuant) {
+    return 'tela';
+  }
+  return 'normal';
+}
+
+function switchAccelMode(mode) {
+  if ((mode !== 'tela' && mode !== 'normal') || S.accelMode === mode) return;
+  if (S.accelMode === 'tela') {
+    S.accelProfiles.tela = pickTelaAccel(S.form);
+    S.accelProfiles.telaSampling = pickSamplingState();
+    Object.assign(S.form, NORMAL_ACCEL_OFF);
+    if (S.accelProfiles.normalSampling) {
+      applySamplingState(S.accelProfiles.normalSampling);
+    } else if (S.scheduleMode === 'builtin' || S.scheduleMode === 'fl2va25') {
+      S.scheduleMode = '';
+      S.form.steps = '';
+      S.form.knots = '';
+    }
+  } else {
+    S.accelProfiles.normalSampling = pickSamplingState();
+    Object.assign(S.form, S.accelProfiles.tela ? { ...TELA_ACCEL_DEFAULTS, ...S.accelProfiles.tela } : TELA_ACCEL_DEFAULTS);
+    if (S.accelProfiles.telaSampling) {
+      applySamplingState(S.accelProfiles.telaSampling);
+    }
+  }
+  S.accelMode = mode;
+  renderForm();
+  schedulePreview();
+}
 
 const DRAFT_KEY = 'tela_web_draft_v2';
 const $ = (sel, root = document) => root.querySelector(sel);
@@ -96,10 +175,12 @@ async function init() {
   applyScenario(S.scenario, true, true);
   if (!(await restoreDraft())) updatePreview();
   bindGlobal();
+  initRightRail();
   refreshStatus();
   loadOutputs();
   loadUploads();
   loadJobs();
+  loadTemplates();
 
   setInterval(refreshStatus, 8000);
   setInterval(() => { if (!document.hidden) loadOutputs(true); }, 15000);
@@ -111,26 +192,34 @@ async function init() {
 }
 
 let draftSyncTimer = null;
+function buildDraftPayload() {
+  const form = { ...S.form };
+  delete form._errors;
+  delete form.outputPath;
+  return {
+    savedAt: Date.now(),
+    scenario: S.scenario,
+    engineMode: S.engineMode,
+    scheduleMode: S.scheduleMode,
+    manualWindow: !!S.manualWindow,
+    targetDur: S.targetDur,
+    openGroups: S.openGroups,
+    accelMode: S.accelMode,
+    accelProfiles: S.accelProfiles,
+    seedMode: S.seedMode,
+    form,
+    refs: S.refs,
+    refmods: S.refmods,
+    loras: S.loras,
+    shots: S.shots,
+    quant: S.quant,
+    resCalc: S.resCalc,
+  };
+}
+
 function saveDraft(skipRemote) {
   try {
-    const form = { ...S.form };
-    delete form._errors;
-    const payload = {
-      savedAt: Date.now(),
-      scenario: S.scenario,
-      engineMode: S.engineMode,
-      scheduleMode: S.scheduleMode,
-      manualWindow: !!S.manualWindow,
-      targetDur: S.targetDur,
-      openGroups: S.openGroups,
-      form,
-      refs: S.refs,
-      refmods: S.refmods,
-      loras: S.loras,
-      shots: S.shots,
-      quant: S.quant,
-      resCalc: S.resCalc,
-    };
+    const payload = buildDraftPayload();
     localStorage.setItem(DRAFT_KEY, JSON.stringify(payload));
     if (!skipRemote) {
       clearTimeout(draftSyncTimer);
@@ -143,6 +232,72 @@ function saveDraft(skipRemote) {
       }, 250);
     }
   } catch (e) { /* 忽略 */ }
+}
+
+function applySnapshot(d, skipRemoteDraft, opts) {
+  if (!d || !d.form) return false;
+  const isBuiltin = !!(opts && opts.builtin);
+  const keepPrompt = d.form.prompt === undefined ? S.form.prompt : undefined;
+  const keepNeg = d.form.promptNeg === undefined ? S.form.promptNeg : undefined;
+  const isVideoScn = d.scenario !== 'still' && d.scenario !== 'upscale';
+  const keepSize = d.form.size === undefined && d.scenario !== 'upscale' ? S.form.size : undefined;
+  const keepFrames = d.form.frames === undefined && isVideoScn ? S.form.frames : undefined;
+  const keepTargetDur = d.targetDur === undefined && isVideoScn ? S.targetDur : undefined;
+  const keepResCalc = d.resCalc === undefined && d.scenario !== 'upscale' ? { ...S.resCalc } : undefined;
+  if (d.scenario && S.schema.scenarios.some((s) => s.id === d.scenario) && (isBuiltin || d.scenario !== S.scenario)) {
+    applyScenario(d.scenario, true, true);
+  }
+  if (isBuiltin) {
+    S.refs = [];
+    S.refmods = [];
+    S.quant = {};
+    S.manualWindow = false;
+  }
+  if (d.engineMode) S.engineMode = d.engineMode;
+  if (d.scheduleMode != null) S.scheduleMode = d.scheduleMode;
+  if (d.manualWindow != null) S.manualWindow = !!d.manualWindow;
+  if (d.targetDur !== undefined) S.targetDur = d.targetDur;
+  if (d.seedMode === 'random' || d.seedMode === 'fixed' || d.seedMode === 'inc') S.seedMode = d.seedMode;
+  if (d.openGroups && typeof d.openGroups === 'object') S.openGroups = d.openGroups;
+  if (d.accelProfiles && typeof d.accelProfiles === 'object') {
+    S.accelProfiles = {
+      tela: d.accelProfiles.tela || null,
+      telaSampling: d.accelProfiles.telaSampling || null,
+      normalSampling: d.accelProfiles.normalSampling || null,
+    };
+  }
+  syncEngineUI();
+  $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === S.scenario));
+  const scn = S.schema.scenarios.find((s) => s.id === S.scenario);
+  if (scn) $('#scenarioDesc').textContent = scn.hint || scn.desc;
+  S.form = { ...S.form, ...d.form };
+  if (keepPrompt !== undefined && S.scenario !== 'storyboard') S.form.prompt = keepPrompt;
+  if (keepNeg !== undefined) S.form.promptNeg = keepNeg;
+  if (keepSize) S.form.size = keepSize;
+  if (keepFrames !== undefined) S.form.frames = keepFrames;
+  if (keepTargetDur !== undefined) S.targetDur = keepTargetDur;
+  if (keepResCalc) S.resCalc = keepResCalc;
+  S.accelMode = (d.accelMode === 'normal' || d.accelMode === 'tela') ? d.accelMode : inferAccelMode(S.form);
+  if (S.accelMode === 'normal') {
+    Object.assign(S.form, NORMAL_ACCEL_OFF);
+    if (S.scheduleMode === 'builtin' || S.scheduleMode === 'fl2va25') S.scheduleMode = '';
+  }
+  if (Array.isArray(d.refs)) {
+    S.refs = d.refs.map((r) => ({
+      ...r,
+      size: typeof r.size === 'number' || /^\d{5,}$/.test(String(r.size || '')) ? '' : (r.size || ''),
+    }));
+  }
+  S.refmods = Array.isArray(d.refmods) ? d.refmods : [];
+  if (Array.isArray(d.loras)) S.loras = d.loras;
+  if (Array.isArray(d.shots) && d.shots.length) S.shots = d.shots;
+  if (d.quant && typeof d.quant === 'object') S.quant = d.quant;
+  if (d.resCalc && typeof d.resCalc === 'object') S.resCalc = { ...S.resCalc, ...d.resCalc };
+  S.touched = true;
+  renderForm();
+  saveDraft(!!skipRemoteDraft);
+  updatePreview();
+  return true;
 }
 
 async function restoreDraft() {
@@ -163,36 +318,7 @@ async function restoreDraft() {
     if (remoteD && (!localD || (remoteD.savedAt || 0) > (localD.savedAt || 0))) {
       d = remoteD;
     }
-    if (!d || !d.form) return false;
-    if (d.scenario && S.schema.scenarios.some((s) => s.id === d.scenario) && d.scenario !== S.scenario) {
-      applyScenario(d.scenario, true, true);
-    }
-    if (d.engineMode) S.engineMode = d.engineMode;
-    if (d.scheduleMode != null) S.scheduleMode = d.scheduleMode;
-    if (d.manualWindow != null) S.manualWindow = !!d.manualWindow;
-    if (d.targetDur !== undefined) S.targetDur = d.targetDur;
-    if (d.openGroups && typeof d.openGroups === 'object') S.openGroups = d.openGroups;
-    syncEngineUI();
-    $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === S.scenario));
-    const scn = S.schema.scenarios.find((s) => s.id === S.scenario);
-    if (scn) $('#scenarioDesc').textContent = scn.hint || scn.desc;
-    S.form = { ...S.form, ...d.form };
-    if (Array.isArray(d.refs)) {
-      S.refs = d.refs.map((r) => ({
-        ...r,
-        size: typeof r.size === 'number' || /^\d{5,}$/.test(String(r.size || '')) ? '' : (r.size || ''),
-      }));
-    }
-    S.refmods = Array.isArray(d.refmods) ? d.refmods : [];
-    if (Array.isArray(d.loras)) S.loras = d.loras;
-    if (Array.isArray(d.shots) && d.shots.length) S.shots = d.shots;
-    if (d.quant && typeof d.quant === 'object') S.quant = d.quant;
-    if (d.resCalc && typeof d.resCalc === 'object') S.resCalc = { ...S.resCalc, ...d.resCalc };
-    S.touched = true;
-    renderForm();
-    saveDraft(true);
-    updatePreview();
-    return true;
+    return applySnapshot(d, true);
   } catch (e) { return false; }
 }
 
@@ -268,7 +394,10 @@ function autoSelectTextEncoder() {
   if (!te.length) return false;
   if (S.form.textEncoder && te.includes(S.form.textEncoder)) return false;
   const std = te.find((n) => /qwen3vl_32b_minimax_h3_int8_convrot/i.test(n));
-  if (std) return false;
+  if (std) {
+    S.form.textEncoder = std;
+    return true;
+  }
   const alt = te.find((n) => /qwen3vl_32b.*int8/i.test(n)) || te.find((n) => /qwen3vl.*h3/i.test(n));
   if (alt) {
     S.form.textEncoder = alt;
@@ -279,8 +408,20 @@ function autoSelectTextEncoder() {
 
 function applyScenario(id, first, skipSave) {
   const scn = S.schema.scenarios.find((s) => s.id === id) || S.schema.scenarios[0];
-  const prev = !first ? { prompt: S.form.prompt, promptNeg: S.form.promptNeg, seed: S.form.seed } : null;
+  const prevScn = S.scenario;
+  const keepVideoLayout = !first && prevScn !== 'still' && prevScn !== 'upscale' && scn.id !== 'still' && scn.id !== 'upscale';
+  const prev = !first ? {
+    prompt: S.form.prompt,
+    promptNeg: S.form.promptNeg,
+    seed: S.form.seed,
+    size: keepVideoLayout ? S.form.size : undefined,
+    frames: keepVideoLayout ? S.form.frames : undefined,
+    resCalc: keepVideoLayout ? { ...S.resCalc } : undefined,
+    targetDur: keepVideoLayout ? S.targetDur : undefined,
+  } : null;
   S.scenario = scn.id;
+  S.scheduleMode = '';
+  if (!first && scn.id === 'upscale') S.openGroups.upscale = true;
 
   $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === scn.id));
   $('#scenarioDesc').textContent = scn.hint || scn.desc;
@@ -294,6 +435,8 @@ function applyScenario(id, first, skipSave) {
     if (prev.prompt && scn.id !== 'storyboard') S.form.prompt = prev.prompt;
     if (prev.promptNeg) S.form.promptNeg = prev.promptNeg;
     if (prev.seed !== undefined && prev.seed !== '') S.form.seed = prev.seed;
+    if (prev.size) S.form.size = prev.size;
+    if (prev.frames !== undefined) S.form.frames = prev.frames;
   }
   if (scn.id === 'storyboard') {
     S.form.prompt = '';
@@ -320,7 +463,9 @@ function applyScenario(id, first, skipSave) {
   autoSelectTextEncoder();
 
   S.form.outputExt = scn.id === 'still' ? '.png' : '.mp4';
-  if (first && S.scenario !== 'upscale' && S.scenario !== 'still') {
+  if (prev && prev.resCalc) {
+    S.resCalc = prev.resCalc;
+  } else if (first && S.scenario !== 'upscale' && S.scenario !== 'still') {
     S.form.size = computeSize(S.resCalc.ratio, S.resCalc.mp, S.resCalc.align);
   } else if (S.form.size && S.form.size.includes('x')) {
     const [w, h] = S.form.size.split('x').map(Number);
@@ -330,7 +475,9 @@ function applyScenario(id, first, skipSave) {
     }
   }
 
-  if (!first) S.targetDur = undefined;
+  if (!first && !keepVideoLayout) S.targetDur = undefined;
+  else if (prev && prev.targetDur !== undefined) S.targetDur = prev.targetDur;
+  if (S.accelMode === 'normal') Object.assign(S.form, NORMAL_ACCEL_OFF);
   renderForm();
   if (!skipSave) schedulePreview();
 }
@@ -388,10 +535,14 @@ function renderForm() {
     parts.push(renderResAndDurSection());
   }
 
-  // 6. 种子 + 音频 并排（附音频路径与时间窗）
-  parts.push(`<div class="row-2">${renderField('seed', S.schema.params.seed)}${renderField('audio', S.schema.params.audio)}</div>`);
-  parts.push(renderField('audioPath', S.schema.params.audioPath));
-  parts.push(renderField('audioWindow', S.schema.params.audioWindow));
+  // 6. 种子 + 音频 并排（超分模式仅显示种子，relayvsr 不支持 --audio）
+  if (S.scenario === 'upscale') {
+    parts.push(renderField('seed', S.schema.params.seed));
+  } else {
+    parts.push(`<div class="row-2">${renderField('seed', S.schema.params.seed)}${renderField('audio', S.schema.params.audio)}</div>`);
+    parts.push(renderField('audioPath', S.schema.params.audioPath));
+    parts.push(renderField('audioWindow', S.schema.params.audioWindow));
+  }
 
   // 7. 模型与采样（2 列精度/显存 + 3 列采样器/CFG/Shift）
   if (!hidden.has('sampling') || !hidden.has('model')) {
@@ -412,16 +563,17 @@ function renderForm() {
       : '';
     const loraInline = !hidden.has('lora') ? renderLoraInline() : '';
     const caps = (S.schema && S.schema.capabilities) || {};
-    const advModelKeys = ['preset', 'imageVae', 'dwdAdapter', 'platoKey'];
-    if (caps.controlnet) advModelKeys.push('controlnet', 'controlVideo', 'controlMask');
+    const advModelKeys = ['preset', 'imageVae', 'dwdAdapter', 'platoKey', 'dial'];
+    if (caps.controlnet) advModelKeys.push('controlnet', 'controlVideo');
     const extraModel = !hidden.has('model')
       ? advModelKeys.map((k) => renderField(k, S.schema.params[k])).join('')
       : '';
     const negField = !hidden.has('prompt') ? renderField('promptNeg', S.schema.params.promptNeg) : '';
 
+    const isTela = S.accelMode !== 'normal';
     parts.push(`
-      <details class="group" open data-group="adv_sampling">
-        <summary>模型与采样 <span>Model &amp; Sampling</span></summary>
+      <details class="group accel-group ${isTela ? 'is-tela' : 'is-normal'}" open data-group="adv_sampling">
+        <summary>模型与采样 <span class="accel-mode-tag ${isTela ? 'is-tela' : 'is-normal'}">${isTela ? 'Tela 模式' : '常规模式'}</span></summary>
         <div class="group-body">${topRow}${sampRow}${loraInline}</div>
       </details>`);
 
@@ -434,42 +586,57 @@ function renderForm() {
     }
   }
 
-  // 8. 推理加速（Spark + TeaCache 快捷开关 + 内存/溢盘/Hessian参数）
+  // 8. 推理加速（Tela 模式 vs 常规模式互斥切换 + 共用显存/硬件资源）
   if (!hidden.has('perf') && S.scenario !== 'upscale') {
+    const isTela = S.accelMode !== 'normal';
     const sparkOn = !!S.form.spark;
     const teaOn = S.form.stepCache === 'tea' || S.form.stepCache === 'reuse+tea';
     parts.push(`
-      <details class="group" open data-group="accel">
-        <summary>推理加速与内存 <span>Acceleration &amp; Memory</span></summary>
+      <details class="group accel-group ${isTela ? 'is-tela' : 'is-normal'}" open data-group="accel">
+        <summary>推理加速与内存 <span class="accel-mode-tag ${isTela ? 'is-tela' : 'is-normal'}">${isTela ? 'Tela 模式' : '常规模式'}</span></summary>
         <div class="group-body">
-          <div class="accel-pills">
-            <label class="accel-pill"><input type="checkbox" data-key="spark" ${sparkOn ? 'checked' : ''}> Spark</label>
-            <label class="accel-pill"><input type="checkbox" id="toggleTeaCache" ${teaOn ? 'checked' : ''}> TeaCache</label>
+          <div class="accel-mode-bar" role="group" aria-label="加速模式切换">
+            <button type="button" class="accel-mode-btn is-tela ${isTela ? 'on' : ''}" data-accel-mode="tela">Tela 模式</button>
+            <button type="button" class="accel-mode-btn is-normal ${!isTela ? 'on' : ''}" data-accel-mode="normal">常规模式</button>
           </div>
-          <div class="help">Spark 按注意力规模启用，短片可能继续走稠密注意力。TeaCache 已有的项目方对照是 FL2VA INT4 25 步，其他配方需比较成片与实际跳步。</div>
-          <div class="row-2">
-            ${renderField('sparkTopk', { ...S.schema.params.sparkTopk, label: 'Spark Top-K', placeholder: '0.15' }, true)}
-            ${renderField('sparkWarmup', { ...S.schema.params.sparkWarmup, label: 'Spark Warmup', placeholder: '0.12' }, true)}
-          </div>
-          ${renderField('stepCacheThresh', { ...S.schema.params.stepCacheThresh, label: 'TeaCache 阈值 Threshold', placeholder: '0.30' }, true)}
-          <div class="row-2">
-            ${renderField('stepCache', S.schema.params.stepCache, true)}
-            ${renderField('cudaGraph', S.schema.params.cudaGraph, true)}
-          </div>
-          <div class="row-2">
-            ${renderField('preloadCodecs', S.schema.params.preloadCodecs, true)}
-            ${renderField('swigluQuant', S.schema.params.swigluQuant, true)}
-          </div>
-          <div class="row-2">
-            ${renderField('ramBudget', S.schema.params.ramBudget, true)}
-            ${renderField('gpuLimit', S.schema.params.gpuLimit, true)}
-          </div>
-          <div class="row-2">
+          ${isTela ? `
+            <div class="accel-section is-tela">
+              <div class="accel-pills">
+                <label class="accel-pill is-spark ${sparkOn ? 'on' : ''}"><input type="checkbox" data-key="spark" ${sparkOn ? 'checked' : ''}> Spark</label>
+                <label class="accel-pill is-tea ${teaOn ? 'on' : ''}"><input type="checkbox" id="toggleTeaCache" ${teaOn ? 'checked' : ''}> TeaCache</label>
+              </div>
+              <div class="help">Spark 按注意力规模启用，短片可能继续走稠密注意力。TeaCache 已有的项目方对照是 FL2VA INT4 25 步，其他配方需比较成片与实际跳步。</div>
+              <div class="row-2">
+                ${renderField('sparkTopk', { ...S.schema.params.sparkTopk, label: 'Spark Top-K', placeholder: '0.15' }, true)}
+                ${renderField('sparkWarmup', { ...S.schema.params.sparkWarmup, label: 'Spark Warmup', placeholder: '0.12' }, true)}
+              </div>
+              ${renderField('sparkReblockReuse', S.schema.params.sparkReblockReuse, true)}
+              ${renderField('stepCacheThresh', { ...S.schema.params.stepCacheThresh, label: 'TeaCache 阈值 Threshold', placeholder: '0.30' }, true)}
+              <div class="row-2">
+                ${renderField('stepCache', S.schema.params.stepCache, true)}
+                ${renderField('cudaGraph', S.schema.params.cudaGraph, true)}
+              </div>
+              ${renderField('swigluQuant', S.schema.params.swigluQuant, true)}
+            </div>
+          ` : `
+            <div class="accel-section is-normal">
+              <div class="help">常规模式已关闭并隐藏所有 Tela 专属加速（Spark、TeaCache、CUDA Graph、SwiGLU 融合量化），切回 Tela 模式可恢复上次调好的设置。</div>
+            </div>
+          `}
+          <div class="accel-section is-shared">
+            <div class="accel-shared-title">显存与硬件资源（两模式共用）</div>
+            <div class="row-2">
+              ${renderField('preloadCodecs', S.schema.params.preloadCodecs, true)}
+              ${renderField('device', S.schema.params.device, true)}
+            </div>
+            <div class="row-2">
+              ${renderField('ramBudget', S.schema.params.ramBudget, true)}
+              ${renderField('gpuLimit', S.schema.params.gpuLimit, true)}
+            </div>
             ${renderField('qkvChunk', S.schema.params.qkvChunk, true)}
-            ${renderField('device', S.schema.params.device, true)}
+            ${renderField('spillDir', S.schema.params.spillDir)}
+            ${renderField('captureHessians', S.schema.params.captureHessians)}
           </div>
-          ${renderField('spillDir', S.schema.params.spillDir)}
-          ${renderField('captureHessians', S.schema.params.captureHessians)}
         </div>
       </details>`);
   }
@@ -496,8 +663,9 @@ function renderForm() {
     if (hidden.has(g.id) || ['prompt', 'basic', 'model', 'refs', 'sampling', 'perf', 'lora', 'window'].includes(g.id)) continue;
     const fields = Object.entries(S.schema.params).filter(([, d]) => d.group === g.id);
     if (!fields.length) continue;
+    const defOpen = g.id === 'upscale' && S.scenario === 'upscale';
     parts.push(`
-      <details class="group" data-group="${esc(g.id)}">
+      <details class="group" ${defOpen ? 'open' : ''} data-group="${esc(g.id)}">
         <summary>${esc(g.label)}</summary>
         <div class="group-body">${fields.map(([k, d]) => renderField(k, d)).join('')}</div>
       </details>`);
@@ -525,40 +693,82 @@ function renderResAndDurSection() {
 
   const resHtml = `
     <div class="field">
-      <label>分辨率 <span>Resolution</span></label>
+      <label>分辨率 <span>Resolution</span><span class="field-readout" id="resReadout">${esc(S.form.size || '736x1280')} px</span></label>
       <div class="row-3">
         <select id="calcRatio" title="宽高比">
           ${ratios.map((r) => `<option value="${r}" ${S.resCalc.ratio === r ? 'selected' : ''}>${r === 'custom' ? '自定义' : r}</option>`).join('')}
         </select>
-        <input type="number" id="calcMp" step="0.05" min="0.1" max="16" value="${esc(S.resCalc.mp || '0.4')}" title="像素预算 (Megapixels)" ${isCustom ? 'disabled' : ''}>
+        <div class="input-unit" title="像素预算 (Megapixels)">
+          <input type="number" id="calcMp" step="0.05" min="0.1" max="16" value="${esc(S.resCalc.mp || '0.4')}" ${isCustom ? 'disabled' : ''}>
+          <span>MP</span>
+        </div>
         <select id="calcAlign" title="对齐倍数" ${isCustom ? 'disabled' : ''}>
           <option value="32" ${Number(S.resCalc.align) === 32 ? 'selected' : ''}>×32</option>
           <option value="64" ${Number(S.resCalc.align) === 64 ? 'selected' : ''}>×64</option>
         </select>
       </div>
       ${isCustom ? `<input type="text" id="f_size" data-key="size" value="${esc(S.form.size || '')}" placeholder="736x1280">` : ''}
-      <div class="calc-readout"><span>输出尺寸</span><b id="resReadout">${esc(S.form.size || '736x1280')} px</b></div>
     </div>`;
 
   const durHtml = (S.scenario === 'still' || S.scenario === 'storyboard') ? '' : `
     <div class="field">
-      <label for="calcDur">目标时长 <span>Duration (s)</span></label>
+      <label for="calcDur">目标时长 <span>Duration</span></label>
       <div class="dur-row">
-        <input type="number" id="calcDur" step="any" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}" title="输入目标秒数，自动对齐到 17k+5 帧">
-        <div class="dur-info" id="durReadout">${esc(S.form.size || '736x1280')} px · ${frames} 帧 · ${durSec} 秒 @ 24 fps</div>
+        <div class="input-unit" title="输入目标秒数，自动对齐到 17k+5 帧">
+          <input type="number" id="calcDur" step="any" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}">
+          <span>秒</span>
+        </div>
+        <div class="dur-info" id="durReadout">${frames} 帧 · ${durSec} 秒 @ 24 fps</div>
       </div>
     </div>`;
 
   return resHtml + durHtml;
 }
 
+const SCHED_LORAS = {
+  pika6: { re: /pika/i, label: 'Pika 6 步 LoRA（如 pika_h3_flex_ref2va_v1_bf16）' },
+  fl2va8: { re: /fl2v.*8step|fl2v.*turbo|lightx2v/i, label: 'FL2VA 8 步 Turbo LoRA（如 minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16）' },
+  pih3_4: { re: /pi[-_]?h3.*4step|4step.*pi[-_]?h3/i, label: 'pi-H3 4 步 LoRA / DWD 适配器（如 pi_h3_4step_dwd_adapter_int8_convrot）' },
+  pih3_2: { re: /pi[-_]?h3.*2step|2step.*pi[-_]?h3/i, label: 'pi-H3 2 步 LoRA / DWD 适配器（如 pi_h3_2step_dwd_adapter_int8_convrot）' },
+};
+const ACCEL_LORA_RES = Object.values(SCHED_LORAS).map((s) => s.re);
+
+function hasSchedLora(mode) {
+  const spec = SCHED_LORAS[mode];
+  if (!spec) return true;
+  if (S.form.dwdAdapter && spec.re.test(String(S.form.dwdAdapter))) return true;
+  return Array.isArray(S.loras) && S.loras.some((l) => l && l.file && spec.re.test(String(l.file)));
+}
+
 function renderScheduleSection() {
-  if (S.form.sampler === 'piflow') {
+  const isPiflow = S.form.sampler === 'piflow';
+  const isTela = S.accelMode !== 'normal';
+  const PIKA_KNOTS = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
+  let m = S.scheduleMode || (S.form.knots === PIKA_KNOTS ? 'pika6' : S.form.knots ? 'knots' : (!isPiflow && S.form.steps) ? 'steps' : '');
+  if (!isTela && (m === 'builtin' || m === 'fl2va25')) m = '';
+  const hasPikaLora = Array.isArray(S.loras) && S.loras.some((l) => l && l.file && /pika/i.test(String(l.file)));
+  const teaOn = S.form.stepCache === 'tea' || S.form.stepCache === 'reuse+tea';
+  const missingSpec = SCHED_LORAS[m] && !hasSchedLora(m) ? SCHED_LORAS[m] : null;
+  const preQuantCk = /int4|nvfp4/i.test(String(S.form.checkpoint || ''));
+  let schedHint = '';
+  if (missingSpec) {
+    schedHint = `<div class="sched-hint warn">未检测到本地 ${esc(missingSpec.label)}，请先下载对应 LoRA 后再生成。</div>`;
+  } else if ((m === 'pih3_4' || m === 'pih3_2') && preQuantCk) {
+    schedHint = '<div class="sched-hint warn">pi-H3 / DWD 适配器仅支持 INT8 / BF16 基座，不支持当前 INT4 / NVFP4 预量化权重；请切换基座，或改用 Pika 6 步 / 25 步方案。</div>';
+  } else if (isTela && m === 'builtin' && hasPikaLora) {
+    schedHint = '<div class="sched-hint warn">已选 Pika LoRA，但当前为「Tela 内置调度」，不会自动应用 Pika 6 步 sigma；如需 Pika sigma 请改选「自动」或「Pika 6 步」。</div>';
+  } else if (isTela && teaOn && (hasPikaLora || ['pika6', 'fl2va8', 'pih3_4', 'pih3_2'].includes(m))) {
+    schedHint = '<div class="sched-hint warn">当前开启了 TeaCache，与低步数蒸馏方案同用收益有限；建议关闭 TeaCache 或改用 25 步纯底模/基线。</div>';
+  } else if (!isTela && hasPikaLora && m === '') {
+    schedHint = '<div class="sched-hint ok">已选 Pika LoRA：常规模式下「自动」将自动应用 Pika 6 步官方 sigma 表。</div>';
+  }
+  let piflowHtml = '';
+  if (isPiflow) {
     const dwd = S.form.dwdAdapter || '';
     const loras = (S.status && S.status.data && S.status.data.models && S.status.data.models.loras) || [];
     const dwds = loras.filter((n) => /dwd_adapter/i.test(n));
     const opts = dwds.length ? dwds : ['pi_h3_2step_dwd_adapter_int8_convrot.safetensors', 'pi_h3_4step_dwd_adapter_int8_convrot.safetensors'];
-    return `
+    piflowHtml = `
       <div class="row-2">
         ${renderField('steps', S.schema.params.steps, true)}
         <div class="field">
@@ -570,22 +780,26 @@ function renderScheduleSection() {
         </div>
       </div>`;
   }
-  const PIKA_KNOTS = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
-  const m = S.scheduleMode || (S.form.knots === PIKA_KNOTS ? 'pika6' : S.form.knots ? 'knots' : S.form.steps ? 'steps' : '');
   return `
     <div class="field">
       <label for="f_schedMode">采样方案 <span>Sampling Schedule</span></label>
       <select id="f_schedMode">
         <option value="" ${m === '' ? 'selected' : ''}>自动（按 LoRA 自适应）</option>
         <option value="pika6" ${m === 'pika6' ? 'selected' : ''}>Pika 6 步 · 官方 sigma 表</option>
-        <option value="builtin" ${m === 'builtin' ? 'selected' : ''}>Tela 内置调度</option>
-        <option value="fl2va25" ${m === 'fl2va25' ? 'selected' : ''}>FL2VA INT4 · 文生视频 25 步基线</option>
+        <option value="fl2va8" ${m === 'fl2va8' ? 'selected' : ''}>FL2VA · Turbo 8 步（Shift 6/3）</option>
+        ${isTela ? `<option value="builtin" ${m === 'builtin' ? 'selected' : ''}>Tela 内置调度</option>` : ''}
+        <option value="pih3_4" ${m === 'pih3_4' ? 'selected' : ''}>pi-H3 · 4 步（Shift 12/3）</option>
+        <option value="pih3_2" ${m === 'pih3_2' ? 'selected' : ''}>pi-H3 · 2 步（Shift 12/3）</option>
+        <option value="ref2va25" ${m === 'ref2va25' ? 'selected' : ''}>Ref2VA · 25 步纯底模（无 LoRA / Shift 12/3）</option>
+        ${isTela ? `<option value="fl2va25" ${m === 'fl2va25' ? 'selected' : ''}>FL2VA · 25 步基线（对齐上游 4b）</option>` : ''}
         <option value="steps" ${m === 'steps' ? 'selected' : ''}>自定义步数</option>
         <option value="knots" ${m === 'knots' ? 'selected' : ''}>自定义采样表</option>
       </select>
+      ${schedHint}
     </div>
-    ${m === 'steps' ? renderField('steps', S.schema.params.steps, true) : ''}
-    ${m === 'knots' ? renderField('knots', S.schema.params.knots, true) : ''}`;
+    ${piflowHtml}
+    ${!isPiflow && m === 'steps' ? renderField('steps', S.schema.params.steps, true) : ''}
+    ${!isPiflow && m === 'knots' ? renderField('knots', S.schema.params.knots, true) : ''}`;
 }
 
 function renderLoraInline() {
@@ -620,7 +834,11 @@ function renderField(key, d, compact) {
   const val = S.form[key];
   const id = 'f_' + key;
   const labelExtra = key === 'seed'
-    ? `<span class="seed-acts"><button type="button" class="link-btn muted" data-seed="-1" title="每次随机">-1</button><button type="button" class="link-btn muted" data-seed="rand" title="生成随机固定值">随机</button></span>`
+    ? `<span class="seed-acts" role="group" aria-label="种子模式">
+        <button type="button" class="seed-mode-btn${S.seedMode === 'random' ? ' on' : ''}" data-seed-mode="random" title="每次生成随机新种子">随机</button>
+        <button type="button" class="seed-mode-btn${S.seedMode === 'fixed' ? ' on' : ''}" data-seed-mode="fixed" title="固定使用当前种子">固定</button>
+        <button type="button" class="seed-mode-btn${S.seedMode === 'inc' ? ' on' : ''}" data-seed-mode="inc" title="每次生成后自动 +1">递增</button>
+      </span>`
     : '';
   const label = `<label for="${id}" ${d.help ? `title="${esc(d.help)}"` : ''}>${esc(d.label || key)}${d.required ? ' <span class="req">*</span>' : ''}${labelExtra}</label>`;
   const help = d.help && !CORE_KEYS.has(key) && !compact ? `<div class="help">${esc(d.help)}</div>` : '';
@@ -631,12 +849,25 @@ function renderField(key, d, compact) {
   let input = '';
   switch (d.type) {
     case 'textarea':
-      input = `<textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea>`;
+      if (key === 'prompt') {
+        input = `<div class="prompt-wrap"><div class="prompt-backdrop" id="promptBackdrop" aria-hidden="true"></div><textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea><div class="at-menu hidden" id="atMenu" role="listbox"></div></div>`;
+      } else {
+        input = `<textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea>`;
+      }
       break;
     case 'number':
-      input = `<input type="number" id="${id}" data-key="${esc(key)}" value="${val ?? ''}"
-        ${d.min != null ? `min="${d.min}"` : ''} ${d.max != null ? `max="${d.max}"` : ''}
-        ${d.step != null ? `step="${d.step}"` : ''} placeholder="${esc(d.placeholder || '默认')}">`;
+      if (key === 'seed') {
+        input = `<div class="input-unit seed-in">
+          <input type="number" id="${id}" data-key="seed" value="${val ?? ''}"
+            ${d.min != null ? `min="${d.min}"` : ''} ${d.max != null ? `max="${d.max}"` : ''}
+            ${d.step != null ? `step="${d.step}"` : ''} placeholder="${S.seedMode === 'random' ? '每次随机' : '0'}">
+          <button type="button" class="seed-roll" data-seed="rand" title="立即随机一个新种子">🎲</button>
+        </div>`;
+      } else {
+        input = `<input type="number" id="${id}" data-key="${esc(key)}" value="${val ?? ''}"
+          ${d.min != null ? `min="${d.min}"` : ''} ${d.max != null ? `max="${d.max}"` : ''}
+          ${d.step != null ? `step="${d.step}"` : ''} placeholder="${esc(d.placeholder || '默认')}">`;
+      }
       break;
     case 'select':
       input = `<select id="${id}" data-key="${esc(key)}">${
@@ -700,6 +931,47 @@ function renderField(key, d, compact) {
       </select>`;
       break;
     }
+    case 'file': {
+      const accept = d.accept || 'image,video';
+      const info = val ? resolveMediaPreview(val) : null;
+      const previewHtml = info ? `
+        <div class="ref-row">
+          <div class="ref-thumb">${info.url && info.kind === 'image'
+            ? `<img src="${esc(info.url)}" alt="">`
+            : info.url && info.kind === 'video'
+              ? `<video src="${esc(info.url)}" muted preload="metadata"></video>`
+              : `<div class="ref-thumb-ph">${info.kind === 'video' ? '视频' : info.kind === 'image' ? '图片' : '文件'}</div>`}</div>
+          <div class="ref-head">
+            <span class="ref-badge ${info.kind === 'video' ? 'video' : ''}">${info.kind === 'video' ? '视频' : info.kind === 'image' ? '图片' : '文件'}</span>
+            <span class="ref-name" title="${esc(val)}">${esc(info.name)}</span>
+          </div>
+          <div class="ref-act">
+            <button type="button" class="btn ghost icon sm danger" data-fileclear="${esc(key)}" title="清除">×</button>
+          </div>
+        </div>` : '';
+      const libItems = getFileLibraryItems(accept);
+      const libBtn = libItems.length ? `<button type="button" class="btn ghost sm file-lib-btn" data-filelib="${esc(key)}">素材库</button>` : '';
+      const libHtml = libItems.length ? `
+        <div class="file-lib hidden" data-filelib-panel="${esc(key)}">
+          ${libItems.map((it) => `
+            <button type="button" class="file-lib-item" data-filepick-item="${esc(key)}" data-path="${esc(it.path)}" title="${esc(it.name)}">
+              ${it.kind === 'video' ? `<video src="${esc(it.url)}" muted preload="metadata"></video>` : `<img src="${esc(it.url)}" alt="" loading="lazy">`}
+              <span>${esc(it.name)}</span>
+            </button>`).join('')}
+        </div>` : '';
+      input = `
+        <div class="file-box">
+          ${previewHtml}
+          <div class="ref-pick" data-filepick="${esc(key)}" data-accept="${esc(accept)}">
+            <span class="btn-tag">选择文件</span>
+            <span>${val ? '替换（点击或拖入图片 / 视频）' : '点击或拖入图片 / 视频'}</span>
+            ${libBtn}
+          </div>
+          ${libHtml}
+          <input type="text" id="${id}" data-key="${esc(key)}" value="${esc(val ?? '')}" placeholder="${esc(d.placeholder || '或输入/粘贴文件路径')}">
+        </div>`;
+      break;
+    }
     default:
       input = `<input type="text" id="${id}" data-key="${esc(key)}" value="${esc(val ?? '')}" placeholder="${esc(d.placeholder || '')}">`;
   }
@@ -713,22 +985,71 @@ function countKind(kind, idx) {
   return n;
 }
 
+function refTag(r, idx) {
+  return r.kind === 'video' ? `<Video ${countKind('video', idx)}>`
+    : r.kind === 'audio' ? `<Audio ${countKind('audio', idx)}>`
+    : `<Picture ${countKind('image', idx)}>`;
+}
+
+function refThumbUrl(r) {
+  if (!r) return '';
+  if (r.url) return r.url;
+  if (r.stored) return '/uploads/' + encodeURIComponent(r.stored);
+  const up = Array.isArray(S.uploads) ? S.uploads.find((u) => u && u.path === r.path) : null;
+  if (up) return '/uploads/' + encodeURIComponent(up.stored || up.name);
+  const base = String(r.path || '').split(/[\\/]/).pop();
+  return base ? '/uploads/' + encodeURIComponent(base) : '';
+}
+
+function formatRefDim(w, h) {
+  if (!w || !h) return '';
+  const gcd = (a, b) => (b ? gcd(b, a % b) : a);
+  const g = gcd(w, h);
+  let rw = w / g;
+  let rh = h / g;
+  if (rw > 32 || rh > 32) {
+    const r = w / h;
+    const known = [[16, 9], [9, 16], [4, 3], [3, 4], [21, 9], [3, 2], [2, 3], [1, 1]];
+    const best = known.find(([a, b]) => Math.abs(r - a / b) < 0.02);
+    if (best) [rw, rh] = best;
+    else if (r >= 1) { rw = Number(r.toFixed(2)); rh = 1; }
+    else { rw = 1; rh = Number((1 / r).toFixed(2)); }
+  }
+  return `${w}×${h} · ${rw}:${rh}`;
+}
+
+window.__refDimLoad = function (el, w, h) {
+  const row = el && el.closest('.ref-row');
+  if (!row || !w || !h) return;
+  const idx = Number(row.dataset.i);
+  if (S.refs[idx]) { S.refs[idx].w = w; S.refs[idx].h = h; }
+  const dimEl = row.querySelector('.ref-dim');
+  if (dimEl) dimEl.textContent = formatRefDim(w, h);
+};
+
+function refThumbHtml(r, cls) {
+  const url = refThumbUrl(r);
+  if (r.kind === 'image' && url) return `<img src="${esc(url)}" alt="" onload="window.__refDimLoad(this,this.naturalWidth,this.naturalHeight)" onerror="this.remove()">`;
+  if (r.kind === 'video' && url) return `<video src="${esc(url)}" muted preload="metadata" onloadedmetadata="window.__refDimLoad(this,this.videoWidth,this.videoHeight)" onerror="this.remove()"></video>`;
+  const label = r.kind === 'video' ? '视频' : r.kind === 'audio' ? '音频' : '图片';
+  return `<div class="${cls || 'ref-thumb-ph'}">${label}</div>`;
+}
+
 function renderRefsSection() {
   const rows = S.refs.map((r, i) => {
-    const badge = r.kind === 'video' ? `<Video ${countKind('video', i)}>` : r.kind === 'audio' ? `<Audio ${countKind('audio', i)}>` : `<Picture ${countKind('image', i)}>`;
+    const badge = refTag(r, i);
     const cls = r.kind === 'video' ? 'video' : r.kind === 'audio' ? 'audio' : '';
+    const dim = formatRefDim(r.w, r.h);
     return `
       <div class="ref-row" data-i="${i}">
-        <div class="ref-badge ${cls}">${esc(badge)}</div>
-        <div class="ref-info">
-          <div class="ref-name" title="${esc(r.path)}">${esc(r.name)}</div>
-          <div class="ref-sub">
-            <input type="text" data-refsize="${i}" placeholder="尺寸 0.92mp/match/max" title="支持 0.92mp、WxH、match 或 max" value="${esc(r.size || '')}">
-            <input type="text" data-refwin="${i}" placeholder="窗口 0-2" value="${esc(r.window || '')}">
-            <button type="button" class="btn ghost sm" data-refinsert="${i}">引用</button>
-          </div>
+        <div class="ref-thumb">${refThumbHtml(r, 'ref-thumb-ph')}</div>
+        <div class="ref-head">
+          <span class="ref-badge ${cls}">${esc(badge)}</span>
+          <span class="ref-dim">${esc(dim)}</span>
+          <span class="ref-name" title="${esc(r.path)}">${esc(r.name)}</span>
         </div>
         <div class="ref-act">
+          <button type="button" class="btn ghost sm" data-refinsert="${i}">引用</button>
           <button type="button" class="btn ghost icon sm" data-refup="${i}" title="上移">↑</button>
           <button type="button" class="btn ghost icon sm" data-refdown="${i}" title="下移">↓</button>
           <button type="button" class="btn ghost icon sm danger" data-refdel="${i}" title="移除">×</button>
@@ -870,9 +1191,6 @@ function bindFormEvents() {
         S.form.size = computeSize(S.resCalc.ratio, S.resCalc.mp, S.resCalc.align);
         const ro = $('#resReadout');
         if (ro) ro.textContent = S.form.size + ' px';
-        const dro = $('#durReadout');
-        const f = Number(S.form.frames) || 73;
-        if (dro) dro.textContent = `${S.form.size} px · ${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
         if ($('#f_size')) renderForm();
       }
       schedulePreview();
@@ -884,26 +1202,42 @@ function bindFormEvents() {
       const f = snapFrames(t.value);
       S.form.frames = f;
       const ro = $('#durReadout');
-      if (ro) ro.textContent = `${S.form.size || '736x1280'} px · ${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
+      if (ro) ro.textContent = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
       schedulePreview();
       return;
     }
 
     if (t.id === 'f_schedMode') {
       const m = t.value;
+      const SCHED_PRESETS = {
+        pika6: { knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0', steps: '', sampler: 'lcm', cfg: 1 },
+        fl2va8: { knots: '', steps: 8, sampler: 'euler', cfg: 1, shift: '6/3' },
+        pih3_4: { knots: '', steps: 4, sampler: 'piflow', cfg: 1, shift: '12/3' },
+        pih3_2: { knots: '', steps: 2, sampler: 'piflow', cfg: 1, shift: '12/3' },
+        ref2va25: { knots: '', steps: 25, sampler: 'euler', cfg: 1, shift: '12/3', clearLoras: true },
+        fl2va25: { knots: '', steps: 25, sampler: 'euler', cfg: 1, shift: '6/3', clearLoras: true },
+      };
       S.scheduleMode = m;
-      if (m === 'builtin' || m === '') {
+      const preset = SCHED_PRESETS[m];
+      S.form.lorasExplicitNone = Boolean(preset && preset.clearLoras);
+      S.form.loraNone = S.form.lorasExplicitNone;
+      if (preset) {
+        const { clearLoras, ...fields } = preset;
+        Object.assign(S.form, fields);
+        if (clearLoras) {
+          S.loras = [];
+          S.form.dwdAdapter = '';
+        } else if (SCHED_LORAS[m]) {
+          const loras = (S.status && S.status.data && S.status.data.models && S.status.data.models.loras) || [];
+          const match = loras.find((n) => SCHED_LORAS[m].re.test(n));
+          const nonAccel = S.loras.filter((l) => l && l.file && !ACCEL_LORA_RES.some((re) => re.test(l.file)));
+          const isPiH3 = m === 'pih3_4' || m === 'pih3_2';
+          S.form.dwdAdapter = isPiH3 ? (match || '') : '';
+          S.loras = match ? [{ file: match, strength: 1, mode: isPiH3 ? 'fold' : 'none' }, ...nonAccel] : nonAccel;
+        }
+      } else if (m === 'builtin' || m === '') {
         S.form.steps = '';
         S.form.knots = '';
-      } else if (m === 'pika6') {
-        S.form.knots = '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0';
-        S.form.steps = '';
-        S.form.sampler = 'lcm';
-        S.form.cfg = 1;
-      } else if (m === 'fl2va25') {
-        S.form.steps = 25;
-        S.form.knots = '';
-        S.form.shift = '12/3';
       } else if (m === 'steps') {
         S.form.knots = '';
         if (!S.form.steps) S.form.steps = 8;
@@ -949,9 +1283,7 @@ function bindFormEvents() {
 
     if (t.id === 'toggleTeaCache') {
       S.form.stepCache = t.checked ? 'tea' : 'off';
-      const sc = $('#f_stepCache');
-      if (sc) sc.value = S.form.stepCache;
-      applyShowIf();
+      renderForm();
       schedulePreview();
       return;
     }
@@ -962,6 +1294,20 @@ function bindFormEvents() {
       if (d.type === 'toggle') S.form[k] = t.checked;
       else if (d.type === 'number') S.form[k] = t.value === '' ? '' : Number(t.value);
       else S.form[k] = t.value;
+
+      if (d.type === 'file') {
+        renderForm();
+        schedulePreview();
+        return;
+      }
+      if (k === 'spark') {
+        const pill = t.closest('.accel-pill');
+        if (pill) pill.classList.toggle('on', t.checked);
+      } else if (k === 'stepCache' || k === 'checkpoint') {
+        renderForm();
+        schedulePreview();
+        return;
+      }
 
       if (k === 'sampler') {
         if (S.form.sampler === 'piflow' && !S.form.steps) S.form.steps = 4;
@@ -975,10 +1321,14 @@ function bindFormEvents() {
         const cd = $('#calcDur');
         if (cd) cd.value = (f / 24).toFixed(1);
         const ro = $('#durReadout');
-        if (ro) ro.textContent = `${f} 帧 · ${(f / 24).toFixed(2)} 秒`;
+        if (ro) ro.textContent = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
       } else if (k === 'size') {
         const ro = $('#resReadout');
         if (ro) ro.textContent = (S.form.size || '') + ' px';
+      } else if (k === 'seed') {
+        if (S.form.seed === -1) S.seedMode = 'random';
+        else if (S.seedMode === 'random' && S.form.seed !== '' && Number(S.form.seed) >= 0) S.seedMode = 'fixed';
+        $$('[data-seed-mode]').forEach((b) => b.classList.toggle('on', b.dataset.seedMode === S.seedMode));
       }
       applyShowIf();
       schedulePreview();
@@ -1053,7 +1403,19 @@ function bindFormEvents() {
     if (!b) return;
     const d = b.dataset;
 
-    if (d.seed) {
+    if (d.accelMode) {
+      switchAccelMode(d.accelMode);
+    } else if (d.seedMode) {
+      S.seedMode = d.seedMode;
+      if ((S.seedMode === 'fixed' || S.seedMode === 'inc') && (S.form.seed === '' || S.form.seed == null || Number(S.form.seed) < 0)) {
+        const nv = S.seedMode === 'fixed' ? Math.floor(Math.random() * 2147483647) : 0;
+        S.form.seed = nv;
+        const el = $('#f_seed');
+        if (el) el.value = nv;
+      }
+      $$('[data-seed-mode]').forEach((btn) => btn.classList.toggle('on', btn.dataset.seedMode === S.seedMode));
+      schedulePreview();
+    } else if (d.seed) {
       const nv = d.seed === 'rand' ? Math.floor(Math.random() * 2147483647) : Number(d.seed);
       S.form.seed = nv;
       const el = $('#f_seed');
@@ -1079,17 +1441,24 @@ function bindFormEvents() {
     } else if (d.refinsert != null) {
       const idx = Number(d.refinsert);
       const r = S.refs[idx];
-      const tag = r.kind === 'video' ? `<Video ${countKind('video', idx)}>`
-        : r.kind === 'audio' ? `<Audio ${countKind('audio', idx)}>`
-        : `<Picture ${countKind('image', idx)}>`;
-      insertAtCursor($('#f_prompt'), tag);
+      insertAtCursor($('#f_prompt'), refTag(r, idx));
       S.form.prompt = $('#f_prompt').value;
+      syncPromptHighlight();
       schedulePreview();
     } else if (d.loradel != null) {
       S.loras.splice(Number(d.loradel), 1);
       renderForm(); schedulePreview();
     } else if (b.id === 'btnAddLora') {
       S.loras.push({ file: '', strength: 1, mode: 'none' });
+      renderForm(); schedulePreview();
+    } else if (d.fileclear) {
+      S.form[d.fileclear] = '';
+      renderForm(); schedulePreview();
+    } else if (d.filelib) {
+      const panel = form.querySelector(`[data-filelib-panel="${CSS.escape(d.filelib)}"]`);
+      if (panel) panel.classList.toggle('hidden');
+    } else if (d.filepickItem) {
+      S.form[d.filepickItem] = d.path || '';
       renderForm(); schedulePreview();
     } else if (d.refmoddel != null) {
       S.refmods.splice(Number(d.refmoddel), 1);
@@ -1167,11 +1536,162 @@ function bindFormEvents() {
     };
   }
 
+  $$('#paramForm [data-filepick]').forEach((fp) => {
+    const key = fp.dataset.filepick;
+    const accept = fp.dataset.accept || 'image,video';
+    fp.onclick = (e) => {
+      if (e.target.closest('[data-filelib]')) return;
+      pickFileForField(key, accept);
+    };
+    fp.ondragover = (e) => { e.preventDefault(); fp.classList.add('over'); };
+    fp.ondragleave = () => fp.classList.remove('over');
+    fp.ondrop = async (e) => {
+      e.preventDefault(); e.stopPropagation(); fp.classList.remove('over');
+      if (e.dataTransfer.files.length) await uploadFileForField(e.dataTransfer.files[0], key);
+    };
+  });
+
   $$('#paramForm details[data-group]').forEach((det) => {
     det.addEventListener('toggle', () => {
       S.openGroups[det.dataset.group] = det.open;
       saveDraft();
     });
+  });
+
+  bindPromptEnhancements();
+}
+
+function syncPromptHighlight() {
+  const ta = $('#f_prompt');
+  const bd = $('#promptBackdrop');
+  if (!ta || !bd) return;
+  bd.style.width = ta.clientWidth + 'px';
+  bd.style.height = ta.clientHeight + 'px';
+  const counts = { image: 0, video: 0, audio: 0 };
+  for (const r of S.refs) counts[r.kind === 'video' ? 'video' : r.kind === 'audio' ? 'audio' : 'image']++;
+  const text = ta.value || '';
+  const re = /<(Picture|Video|Audio)\s+(\d+)>/gi;
+  let html = '';
+  let last = 0;
+  let m;
+  while ((m = re.exec(text)) !== null) {
+    html += esc(text.slice(last, m.index));
+    const kindWord = m[1].toLowerCase();
+    const num = Number(m[2]);
+    const kindKey = kindWord === 'video' ? 'video' : kindWord === 'audio' ? 'audio' : 'image';
+    const valid = num >= 1 && num <= counts[kindKey];
+    const cls = valid ? (kindKey === 'video' ? 'vid' : kindKey === 'audio' ? 'aud' : 'img') : 'invalid';
+    html += `<mark class="ref-hl ${cls}">${esc(m[0])}</mark>`;
+    last = m.index + m[0].length;
+  }
+  html += esc(text.slice(last));
+  if (text.endsWith('\n')) html += ' ';
+  bd.innerHTML = html;
+  bd.scrollTop = ta.scrollTop;
+  bd.scrollLeft = ta.scrollLeft;
+}
+
+function bindPromptEnhancements() {
+  const ta = $('#f_prompt');
+  const menu = $('#atMenu');
+  if (!ta) return;
+  syncPromptHighlight();
+  ta.addEventListener('scroll', () => {
+    const bd = $('#promptBackdrop');
+    if (bd) { bd.scrollTop = ta.scrollTop; bd.scrollLeft = ta.scrollLeft; }
+  });
+  if (typeof ResizeObserver === 'function') {
+    new ResizeObserver(() => syncPromptHighlight()).observe(ta);
+  }
+  if (!menu) return;
+
+  let atStart = -1;
+  let activeIdx = 0;
+  let items = [];
+
+  const closeMenu = () => {
+    atStart = -1;
+    items = [];
+    menu.classList.add('hidden');
+    menu.innerHTML = '';
+  };
+
+  const applyItem = (idx) => {
+    const it = items[idx];
+    if (!it || atStart < 0) return;
+    const pos = ta.selectionStart ?? ta.value.length;
+    ta.value = ta.value.slice(0, atStart) + it.tag + ta.value.slice(pos);
+    const nextPos = atStart + it.tag.length;
+    ta.focus();
+    ta.selectionStart = ta.selectionEnd = nextPos;
+    S.form.prompt = ta.value;
+    closeMenu();
+    syncPromptHighlight();
+    schedulePreview();
+  };
+
+  const renderMenu = () => {
+    const pos = ta.selectionStart ?? 0;
+    const before = ta.value.slice(0, pos);
+    const m = before.match(/(?:^|[\s,.;:!?()[\]{}"'，。！？、；：（【])@([^\s@<>]*)$/);
+    if (!m) { closeMenu(); return; }
+    const q = m[1].toLowerCase();
+    atStart = pos - m[1].length - 1;
+    const all = S.refs.map((r, i) => ({
+      r, tag: refTag(r, i),
+      cls: r.kind === 'video' ? 'video' : r.kind === 'audio' ? 'audio' : '',
+    }));
+    items = all.filter((it) => !q || it.tag.toLowerCase().includes(q) || String(it.r.name || '').toLowerCase().includes(q));
+    activeIdx = 0;
+    if (!all.length) {
+      menu.innerHTML = '<div class="at-empty">暂无参考素材，请先在上方添加</div>';
+      menu.classList.remove('hidden');
+      return;
+    }
+    if (!items.length) { closeMenu(); return; }
+    menu.innerHTML = items.map((it, i) => `
+      <div class="at-item ${i === 0 ? 'active' : ''}" data-atidx="${i}" role="option">
+        <div class="at-item-thumb">${refThumbHtml(it.r, '')}</div>
+        <span class="ref-badge ${it.cls}">${esc(it.tag)}</span>
+        <span class="at-item-name">${esc(it.r.name || '')}</span>
+      </div>`).join('');
+    menu.classList.remove('hidden');
+  };
+
+  ta.addEventListener('input', () => {
+    syncPromptHighlight();
+    renderMenu();
+  });
+  ta.addEventListener('click', renderMenu);
+  ta.addEventListener('blur', () => setTimeout(closeMenu, 120));
+  ta.addEventListener('keydown', (e) => {
+    if (menu.classList.contains('hidden') || !items.length) return;
+    if (e.key === 'ArrowDown') {
+      e.preventDefault();
+      activeIdx = (activeIdx + 1) % items.length;
+    } else if (e.key === 'ArrowUp') {
+      e.preventDefault();
+      activeIdx = (activeIdx - 1 + items.length) % items.length;
+    } else if (e.key === 'Enter' || e.key === 'Tab') {
+      e.preventDefault();
+      applyItem(activeIdx);
+      return;
+    } else if (e.key === 'Escape') {
+      e.preventDefault();
+      closeMenu();
+      return;
+    } else {
+      return;
+    }
+    $$('.at-item', menu).forEach((el, i) => el.classList.toggle('active', i === activeIdx));
+    const act = $('.at-item.active', menu);
+    if (act) act.scrollIntoView({ block: 'nearest' });
+  });
+  menu.addEventListener('mousedown', (e) => {
+    const el = e.target.closest('[data-atidx]');
+    if (!el) return;
+    e.preventDefault();
+    applyItem(Number(el.dataset.atidx));
   });
 }
 
@@ -1296,7 +1816,20 @@ async function submitJob() {
     if (el) el.focus();
     return;
   }
+  if (S.seedMode === 'random') {
+    const nv = Math.floor(Math.random() * 2147483647);
+    S.form.seed = nv;
+    const seedEl = $('#f_seed');
+    if (seedEl) seedEl.value = nv;
+  }
   const form = buildFormPayload();
+  if (S.seedMode === 'inc') {
+    const nextSeed = Math.max(0, Math.round(Number(S.form.seed) || 0)) + 1;
+    S.form.seed = nextSeed;
+    const seedEl = $('#f_seed');
+    if (seedEl) seedEl.value = nextSeed;
+    schedulePreview();
+  }
   const ext = S.form.outputExt || '.mp4';
   const ts = new Date();
   const p = (n) => String(n).padStart(2, '0');
@@ -1361,6 +1894,7 @@ async function loadJobs(followRunning) {
     }
     renderJobs();
     renderMonitor();
+    if (S.outputs.length) renderGallery();
     if (running && S.monitorJobId === running.id && S.activeJobId !== running.id) {
       attachStream(running.id);
     }
@@ -1469,7 +2003,11 @@ function renderMonitor() {
   $('#mDecode').textContent = decSec != null ? fmtSec(decSec) : '—';
   $('#mEngine').textContent = engSec != null ? fmtSec(engSec) : '—';
 
-  $('#monExtra').textContent = st.ditStream ? `流送层 ${st.ditStream.streamed}/${st.ditStream.total}` : '';
+  const extraParts = [];
+  if (st.ditStream) extraParts.push(`流送层 ${st.ditStream.streamed}/${st.ditStream.total}`);
+  if (st.cacheState) extraParts.push(`缓存 ${st.cacheState}`);
+  if (st.clip && st.clip.cacheHit !== undefined) extraParts.push(`clip命中:${st.clip.cacheHit ? '是' : '否'}`);
+  $('#monExtra').textContent = extraParts.join(' · ');
   $('#monInlineCmd').textContent = j.cmd || 'tela render';
   if (S.inlineLogJobId !== j.id) {
     S.inlineLogJobId = j.id;
@@ -1676,8 +2214,14 @@ function reuseJob(j, randSeedAndRun) {
   S.quant = f.quant && typeof f.quant === 'object' ? { ...f.quant } : {};
   delete f.refs; delete f.refmods; delete f.loras; delete f.quant; delete f.scenario;
   S.form = f;
+  S.accelMode = inferAccelMode(S.form);
+  if (S.accelMode === 'tela') S.accelProfiles.tela = pickTelaAccel(S.form);
   S.touched = true;
-  if (randSeedAndRun) S.form.seed = Math.floor(Math.random() * 2147483647);
+  if (randSeedAndRun) {
+    S.form.seed = Math.floor(Math.random() * 2147483647);
+  } else {
+    S.seedMode = Number(S.form.seed) === -1 ? 'random' : 'fixed';
+  }
 
   if (S.form.size && S.form.size.includes('x')) {
     const [w, h] = S.form.size.split('x').map(Number);
@@ -1905,6 +2449,10 @@ function fillModal(j, logs) {
   if (st.attention) rows.push(['注意力', st.attention + (st.sparkFallback ? `（回退：${st.sparkFallback}）` : '')]);
   if (st.peakMib) rows.push(['显存峰值', (st.peakMib / 1024).toFixed(2) + ' GB']);
   if (st.schedule) rows.push(['调度', `${st.schedule.source} · ${st.schedule.steps} 步 · shift ${st.schedule.shift}`]);
+  if (st.cacheState || st.clip) {
+    const cacheTxt = [st.cacheState, st.clip && st.clip.cacheHit !== undefined ? `clip命中:${st.clip.cacheHit ? '是' : '否'}` : ''].filter(Boolean).join(' · ');
+    if (cacheTxt) rows.push(['缓存状态', cacheTxt]);
+  }
   if (st.error) rows.push(['错误', st.error]);
 
   $('#modalKv').innerHTML = rows.map(([k, v]) => `<dt>${esc(k)}</dt><dd>${esc(v)}</dd>`).join('');
@@ -2063,7 +2611,7 @@ function renderQueueModal() {
             <span class="queue-tag ${isRun ? 'running' : 'queued'}">${tag}</span>
             <span>${esc(title)} · ${esc(j.id.slice(-6))}</span>
           </div>
-          <div class="queue-item-meta">${esc(meta || fmtTime(j.createdAt))}</div>
+          <div class="queue-item-meta" title="${esc(meta || fmtTime(j.createdAt))}">${esc(meta || fmtTime(j.createdAt))}</div>
         </div>
         <div class="queue-item-actions">
           <button type="button" class="btn ghost sm" data-qwatch="${esc(j.id)}">监控</button>
@@ -2092,6 +2640,70 @@ async function clearQueuedJobs() {
 // ─────────────────────────────────────────────────────────
 // 上传 / 成片 / 状态
 // ─────────────────────────────────────────────────────────
+function resolveMediaPreview(val) {
+  const norm = String(val || '').replace(/\\/g, '/');
+  const up = Array.isArray(S.uploads) ? S.uploads.find((u) => u && String(u.path || '').replace(/\\/g, '/') === norm) : null;
+  if (up) return { url: up.url || ('/uploads/' + encodeURIComponent(up.stored || up.name)), kind: up.kind || 'file', name: up.name };
+  const outDir = S.schema && S.schema.config && S.schema.config.outputDir
+    ? S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '') : '';
+  if (outDir && Array.isArray(S.outputs)) {
+    const out = S.outputs.find((o) => o && (outDir + '/' + o.name) === norm);
+    if (out) return { url: out.url, kind: out.kind || 'file', name: out.name };
+  }
+  const kind = /\.(png|jpe?g|webp|gif|bmp)$/i.test(norm) ? 'image'
+    : /\.(mp4|mov|webm|mkv|avi)$/i.test(norm) ? 'video' : 'file';
+  return { url: '', kind, name: norm.split('/').pop() || val };
+}
+
+function getFileLibraryItems(accept) {
+  const kinds = new Set(String(accept || 'image,video').split(',').map((s) => s.trim()).filter(Boolean));
+  const outDir = S.schema && S.schema.config && S.schema.config.outputDir
+    ? S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '') : '';
+  const items = [];
+  for (const u of (S.uploads || [])) {
+    if (u && kinds.has(u.kind)) items.push({ path: u.path, url: u.url || ('/uploads/' + encodeURIComponent(u.stored || u.name)), kind: u.kind, name: u.name });
+  }
+  if (outDir) {
+    for (const o of (S.outputs || [])) {
+      if (o && kinds.has(o.kind)) items.push({ path: outDir + '/' + o.name, url: o.url, kind: o.kind, name: o.name });
+    }
+  }
+  return items.slice(0, 24);
+}
+
+function pickFileForField(key, accept) {
+  const inp = document.createElement('input');
+  inp.type = 'file';
+  inp.accept = String(accept || 'image,video').split(',').map((k) => `${k.trim()}/*`).join(',');
+  inp.style.cssText = 'position:fixed;left:-9999px;top:-9999px;opacity:0;pointer-events:none;';
+  document.body.appendChild(inp);
+  inp.onchange = async () => {
+    try {
+      if (inp.files && inp.files[0]) await uploadFileForField(inp.files[0], key);
+    } finally { inp.remove(); }
+  };
+  inp.addEventListener('cancel', () => inp.remove(), { once: true });
+  inp.click();
+}
+
+async function uploadFileForField(file, key) {
+  const fd = new FormData();
+  fd.append('file', file, file.name);
+  try {
+    const r = await api('/api/upload', { method: 'POST', body: fd });
+    const f = r.files && r.files[0];
+    if (!f) return;
+    S.uploads.unshift(f);
+    S.form[key] = f.path;
+    renderUploads();
+    renderForm();
+    schedulePreview();
+    toast(`已选择 ${f.name}`, 'ok');
+  } catch (e) {
+    toast('上传失败：' + e.message, 'err');
+  }
+}
+
 function pickFiles(asRef) {
   const inp = document.createElement('input');
   inp.type = 'file';
@@ -2117,7 +2729,7 @@ async function uploadFiles(fileList, asRef) {
     const r = await api('/api/upload', { method: 'POST', body: fd });
     for (const f of r.files) {
       S.uploads.unshift(f);
-      if (asRef) S.refs.push({ path: f.path, name: f.name, kind: f.kind, size: '', window: '' });
+      if (asRef) S.refs.push({ path: f.path, name: f.name, kind: f.kind, stored: f.stored || '', url: f.url || '', size: '', window: '' });
     }
     renderUploads();
     if (asRef) { renderForm(); schedulePreview(); }
@@ -2176,6 +2788,19 @@ async function loadOutputs(silent) {
   } catch (e) { if (!silent) toast('读取成片失败：' + e.message, 'err'); }
 }
 
+function findJobForOutput(f) {
+  if (!f) return null;
+  let best = null;
+  for (const j of S.jobs.values()) {
+    if ((j.kind && j.kind !== 'render') || !j.form) continue;
+    const base = j.outputPath ? String(j.outputPath).replace(/\\/g, '/').split('/').pop() : '';
+    if (j.outputUrl === f.url || (base && base === f.name)) {
+      if (!best || (j.createdAt || 0) > (best.createdAt || 0)) best = j;
+    }
+  }
+  return best;
+}
+
 function renderGallery() {
   $('#galleryEmpty').classList.toggle('hidden', S.outputs.length > 0);
   $('#galleryCount').textContent = S.outputs.length + ' 个文件';
@@ -2185,19 +2810,96 @@ function renderGallery() {
     const media = f.kind === 'video'
       ? `<video src="${esc(f.url)}" muted preload="metadata" playsinline></video>`
       : `<img src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy">`;
-    return `<div class="thumb" data-out="${i}">${media}<span class="tag">${esc(f.kind === 'video' ? '视频' : '图片')}</span></div>`;
+    const reuseBtn = findJobForOutput(f)
+      ? `<button type="button" class="thumb-reuse" data-outreuse="${i}" title="复用该成片的生成参数">复用</button>`
+      : '';
+    return `<div class="thumb" data-out="${i}">${media}<span class="tag">${esc(f.kind === 'video' ? '视频' : '图片')}</span>${reuseBtn}</div>`;
   }).join('');
+}
+
+function fmtDateTime(t) {
+  if (!t) return '—';
+  const d = new Date(t);
+  const p = (n) => String(n).padStart(2, '0');
+  return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())} ${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+function fmtAspect(w, h) {
+  if (!w || !h) return '—';
+  let a = Math.round(w), b = Math.round(h);
+  while (b) { const t = a % b; a = b; b = t; }
+  const rw = Math.round(w) / a, rh = Math.round(h) / a;
+  if (rw <= 21 && rh <= 21) return `${rw}:${rh}`;
+  return `${(w / h).toFixed(2)}:1`;
+}
+
+function renderPreviewMeta(info) {
+  const el = $('#previewMeta');
+  if (!el) return;
+  const items = [
+    ['比例', info.width && info.height ? fmtAspect(info.width, info.height) : '—'],
+    ['分辨率', info.width && info.height ? `${info.width} × ${info.height}` : '—'],
+  ];
+  if (info.kind === 'video') {
+    items.push(['帧率', info.fps ? `${info.fps} fps` : '—']);
+  }
+  items.push(['文件大小', fmtBytes(info.size)]);
+  items.push(['创建时间', fmtDateTime(info.ctime || info.mtime)]);
+  el.innerHTML = items.map(([k, v]) => `<span class="pm-item"><span class="pm-k">${esc(k)}</span><span class="pm-v">${esc(v)}</span></span>`).join('');
+}
+
+function closePreviewModal() {
+  S.previewFile = null;
+  $('#previewModal').classList.add('hidden');
+  $('#previewBody').innerHTML = '';
+  const metaEl = $('#previewMeta');
+  if (metaEl) metaEl.innerHTML = '';
 }
 
 function openPreview(idx) {
   const f = S.outputs[idx];
   if (!f) return;
   S.previewFile = f;
+  const job = findJobForOutput(f);
+  const info = {
+    kind: f.kind,
+    size: f.size,
+    ctime: f.ctime || f.mtime,
+    mtime: f.mtime,
+    width: 0,
+    height: 0,
+    fps: job && job.form && Number(job.form.fps) > 0 ? Number(job.form.fps) : 0,
+  };
   $('#previewTitle').textContent = f.name;
   $('#previewBody').innerHTML = f.kind === 'video'
     ? `<video src="${esc(f.url)}" controls preload="metadata" playsinline></video>`
     : `<img src="${esc(f.url)}" alt="${esc(f.name)}">`;
+  renderPreviewMeta(info);
+  const mediaEl = $('#previewBody').firstElementChild;
+  if (mediaEl) {
+    const onReady = () => {
+      if (S.previewFile !== f) return;
+      const w = f.kind === 'video' ? mediaEl.videoWidth : mediaEl.naturalWidth;
+      const h = f.kind === 'video' ? mediaEl.videoHeight : mediaEl.naturalHeight;
+      if (w && h) {
+        info.width = w;
+        info.height = h;
+        renderPreviewMeta(info);
+      }
+    };
+    mediaEl.addEventListener(f.kind === 'video' ? 'loadedmetadata' : 'load', onReady, { once: true });
+  }
+  api('/api/outputs/' + encodeURIComponent(f.name) + '/meta').then((r) => {
+    if (!r || !r.meta || S.previewFile !== f || $('#previewModal').classList.contains('hidden')) return;
+    if (r.meta.width) info.width = r.meta.width;
+    if (r.meta.height) info.height = r.meta.height;
+    if (r.meta.fps) info.fps = r.meta.fps;
+    if (r.meta.size != null) info.size = r.meta.size;
+    if (r.meta.ctime) info.ctime = r.meta.ctime;
+    renderPreviewMeta(info);
+  }).catch(() => {});
   $('#previewDownload').href = f.url + '?download=1';
+  $('#previewReuseParams').classList.toggle('hidden', !job);
   $('#previewReuse').classList.toggle('hidden', f.kind !== 'video' && f.kind !== 'image');
   $('#previewModal').classList.remove('hidden');
 }
@@ -2208,18 +2910,86 @@ function syncEngineUI(resident) {
   const r = resident || (S.status && S.status.resident) || { state: 'stopped' };
   const isResidentMode = S.engineMode === 'resident';
   const isAlive = r.state !== 'stopped' && r.state !== 'error';
+  const telaReady = !S.status || S.status.ok !== false;
+
   const btnStart = $('#btnStartResident');
-  if (btnStart) btnStart.classList.toggle('hidden', !(isResidentMode && !isAlive));
+  if (btnStart) {
+    btnStart.classList.toggle('hidden', !(isResidentMode && !isAlive));
+    btnStart.disabled = !telaReady;
+    btnStart.title = telaReady ? '预热启动 tela serve 常驻进程' : 'Tela 不可用，无法启动常驻进程';
+  }
+  const showResidentCtrls = isResidentMode || isAlive;
+  const freeTitle = r.state === 'ready' ? '调用 /free 热卸载显存并保留常驻进程' : '常驻服务未就绪，无法释放显存';
+  const stopTitle = isAlive ? '终止 tela serve 常驻进程' : '当前无运行中的常驻进程';
   const btnFree = $('#btnFreeResident');
   if (btnFree) {
-    btnFree.classList.toggle('hidden', !isAlive);
+    btnFree.classList.toggle('hidden', !showResidentCtrls);
     btnFree.disabled = r.state !== 'ready';
+    btnFree.title = freeTitle;
   }
   const btnStop = $('#btnReleaseResident');
   if (btnStop) {
-    btnStop.classList.toggle('hidden', !isAlive);
+    btnStop.classList.toggle('hidden', !showResidentCtrls);
     btnStop.disabled = !isAlive;
+    btnStop.title = stopTitle;
   }
+
+  // 顶栏：常驻模式显示常驻胶囊；其他模式显示独立的「释放显存」按钮
+  const resWrap = $('#residentWrap');
+  if (resWrap) resWrap.classList.toggle('hidden', !isResidentMode);
+  const resPop = $('#residentPopover');
+  if (resPop && !isResidentMode) resPop.classList.add('hidden');
+  const btnQuickRelease = $('#btnQuickReleaseVram');
+  if (btnQuickRelease) {
+    btnQuickRelease.classList.toggle('hidden', isResidentMode);
+    btnQuickRelease.classList.toggle('has-queue', isAlive);
+    btnQuickRelease.title = isAlive
+      ? '后台仍有常驻进程，点击停止并释放显存/内存'
+      : '停止后台常驻进程以释放显存与内存';
+  }
+  const chip = $('#chipResident');
+  const vramUsedMb = r.vramFreeMb != null && r.vramTotalMb != null ? Math.max(0, r.vramTotalMb - r.vramFreeMb) : null;
+  const vramText = vramUsedMb != null
+    ? `${(vramUsedMb / 1024).toFixed(1)}/${(r.vramTotalMb / 1024).toFixed(0)}G`
+    : '';
+  const stateLabel = r.state === 'ready' ? (vramText ? `就绪 ${vramText}` : '就绪')
+    : r.state === 'starting' ? '加载中…'
+    : r.state === 'error' ? '异常'
+    : '未启动';
+  if (chip) {
+    chip.className = 'chip chip-btn' + (r.state === 'ready' ? ' ok' : r.state === 'starting' ? ' busy' : r.state === 'error' ? ' bad' : '');
+    const vEl = chip.querySelector('.v');
+    if (vEl) vEl.textContent = stateLabel;
+  }
+  const popBadge = $('#resPopState');
+  if (popBadge) popBadge.textContent = stateLabel;
+  const popMeta = $('#resPopMeta');
+  if (popMeta) {
+    const ckName = (r.checkpoint || '默认预设').replace(/\.safetensors$/, '');
+    const lines = [
+      `端口：127.0.0.1:${r.port || 8765} · PID：${r.pid || '—'}`,
+      `模型：${ckName}`,
+    ];
+    if (r.vramFreeMb != null && r.vramTotalMb != null) {
+      lines.push(`显存可用：${r.vramFreeMb} / ${r.vramTotalMb} MB`);
+    }
+    popMeta.innerHTML = lines.map((l) => `<div>${esc(l)}</div>`).join('');
+  }
+  const popErr = $('#resPopErr');
+  if (popErr) {
+    popErr.textContent = r.error || '';
+    popErr.classList.toggle('hidden', !r.error);
+  }
+  const popStart = $('#btnPopStartResident');
+  if (popStart) {
+    popStart.disabled = isAlive || !telaReady;
+    popStart.title = !telaReady ? 'Tela 不可用' : isAlive ? '常驻服务已启动' : '预热启动常驻服务';
+  }
+  const popFree = $('#btnPopFreeResident');
+  if (popFree) { popFree.disabled = r.state !== 'ready'; popFree.title = freeTitle; }
+  const popStop = $('#btnPopStopResident');
+  if (popStop) { popStop.disabled = !isAlive; popStop.title = stopTitle; }
+
   const desc = $('#engineDesc');
   if (!desc) return;
   if (S.engineMode === 'resident') {
@@ -2244,10 +3014,17 @@ async function refreshStatus(force) {
     const prevNull = !S.status;
     S.status = r;
     if (!r.ok) {
-      $('#chipGpu').className = 'chip bad';
+      $('#chipGpu').className = 'chip bad chip-btn';
+      $('#chipGpu').title = '点击打开环境配置向导';
       $('#chipGpu .v').textContent = r.error || '不可用';
+      $('#buildInfo').textContent = r.setupState === 'missing_home' ? '未配置 Tela 主目录'
+        : r.setupState === 'missing_bin' ? '缺少 tela.exe'
+        : 'Tela 不可用';
+      syncEngineUI(r.resident);
+      if (window.TelaSetup && window.TelaSetup.onStatus) window.TelaSetup.onStatus(r);
       return;
     }
+    $('#chipGpu').title = '';
     const d = r.data;
     const gpu = d.gpu || {};
     const host = d.host || {};
@@ -2263,8 +3040,12 @@ async function refreshStatus(force) {
     $('#buildInfo').textContent = `tela ${ver} · ${d.models.checkpoints.length} 模型 · ${d.models.loras.length} LoRA`;
     $('#chipGpu').className = 'chip ok';
     $('#chipGpu .v').textContent = `${gpu.name || 'GPU'} (${arch})`;
-    $('#chipVram .v').textContent = vramFree != null ? `${(vramFree / 1024).toFixed(1)}/${(vramTotal / 1024).toFixed(0)}G` : '—';
-    $('#chipRam .v').textContent = ramAvail != null ? `${(ramAvail / 1024).toFixed(0)}/${(ramTotal / 1024).toFixed(0)}G` : '—';
+    const vramUsed = vramFree != null && vramTotal != null ? Math.max(0, vramTotal - vramFree) : null;
+    const ramUsed = ramAvail != null && ramTotal != null ? Math.max(0, ramTotal - ramAvail) : null;
+    $('#chipVram .v').textContent = vramUsed != null ? `${(vramUsed / 1024).toFixed(1)}/${(vramTotal / 1024).toFixed(0)}G` : '—';
+    $('#chipVram').title = vramUsed != null ? `已用显存 ${(vramUsed / 1024).toFixed(1)}G / ${(vramTotal / 1024).toFixed(0)}G（可用 ${(vramFree / 1024).toFixed(1)}G）` : '显存状态';
+    $('#chipRam .v').textContent = ramUsed != null ? `${(ramUsed / 1024).toFixed(0)}/${(ramTotal / 1024).toFixed(0)}G` : '—';
+    $('#chipRam').title = ramUsed != null ? `已用内存 ${(ramUsed / 1024).toFixed(0)}G / ${(ramTotal / 1024).toFixed(0)}G（可用 ${(ramAvail / 1024).toFixed(0)}G）` : '内存状态';
 
     const teChanged = autoSelectTextEncoder();
     if (prevNull || teChanged || force) renderForm();
@@ -2274,6 +3055,7 @@ async function refreshStatus(force) {
     const cntRm = $('#cntRefmods');
     if (cntRm) cntRm.textContent = rmCount;
     if (window.TelaTools && window.TelaTools.onStatus) window.TelaTools.onStatus(r);
+    if (window.TelaSetup && window.TelaSetup.onStatus) window.TelaSetup.onStatus(r);
     if (force) toast('模型与状态已刷新', 'ok');
   } catch (e) {
     $('#chipGpu').className = 'chip bad';
@@ -2295,10 +3077,57 @@ function bindGlobal() {
   if (h) switchTab(h);
 
   $('#btnSubmit').addEventListener('click', submitJob);
-  $('#f_engineMode').addEventListener('change', (e) => {
-    S.engineMode = e.target.value;
+  $('#f_engineMode').addEventListener('change', async (e) => {
+    const prevMode = S.engineMode;
+    const nextMode = e.target.value;
+    S.engineMode = nextMode;
     syncEngineUI();
     schedulePreview();
+    const r = S.status && S.status.resident;
+    if (prevMode === 'resident' && nextMode !== 'resident' && r && (r.state === 'ready' || r.state === 'starting')) {
+      const vramHint = (r.vramFreeMb != null && r.vramTotalMb != null)
+        ? `（当前可用显存 ${r.vramFreeMb}/${r.vramTotalMb} MB）`
+        : '';
+      if (confirm(`常驻推理进程仍在后台运行${vramHint}，切换模式不会自动释放显存。\n\n是否立即停止常驻进程？`)) {
+        try {
+          const res = await api('/api/resident/stop', { method: 'POST' });
+          if (S.status) S.status.resident = res.resident;
+          syncEngineUI(res.resident);
+          refreshStatus();
+          toast('已停止常驻服务进程', 'ok');
+        } catch (err) { toast('停止进程失败：' + err.message, 'err'); }
+      }
+    }
+  });
+  const resChip = $('#chipResident');
+  const resPop = $('#residentPopover');
+  if (resChip && resPop) {
+    resChip.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resPop.classList.toggle('hidden');
+    });
+    document.addEventListener('click', (e) => {
+      if (!resPop.classList.contains('hidden') && !e.target.closest('#residentWrap')) {
+        resPop.classList.add('hidden');
+      }
+    });
+  }
+  $('#btnPopStartResident')?.addEventListener('click', () => $('#btnStartResident')?.click());
+  $('#btnPopFreeResident')?.addEventListener('click', () => $('#btnFreeResident')?.click());
+  $('#btnPopStopResident')?.addEventListener('click', () => $('#btnReleaseResident')?.click());
+  $('#btnQuickReleaseVram')?.addEventListener('click', async () => {
+    const r = S.status && S.status.resident;
+    if (!r || (r.state !== 'ready' && r.state !== 'starting')) {
+      toast('当前无后台常驻进程（独立进程任务结束后已自动回收）');
+      return;
+    }
+    try {
+      const res = await api('/api/resident/stop', { method: 'POST' });
+      if (S.status) S.status.resident = res.resident;
+      syncEngineUI(res.resident);
+      refreshStatus();
+      toast('已停止后台常驻进程并释放显存/内存', 'ok');
+    } catch (err) { toast('释放显存失败：' + err.message, 'err'); }
   });
   let residentPollTimer = null;
   const pollResidentUntilSettled = () => {
@@ -2333,8 +3162,12 @@ function bindGlobal() {
       });
       if (S.status) S.status.resident = r.resident;
       syncEngineUI(r.resident);
-      toast('正在启动常驻服务…');
-      if (r.resident.state === 'starting') pollResidentUntilSettled();
+      if (r.resident.state === 'error') {
+        toast('常驻服务启动失败：' + (r.resident.error || '未知错误'), 'err');
+      } else {
+        toast('正在启动常驻服务…');
+        if (r.resident.state === 'starting') pollResidentUntilSettled();
+      }
     } catch (e) { toast('启动常驻失败：' + e.message, 'err'); }
   });
   $('#btnFreeResident').addEventListener('click', async () => {
@@ -2342,6 +3175,7 @@ function bindGlobal() {
       const r = await api('/api/resident/free', { method: 'POST' });
       if (S.status) S.status.resident = r.resident;
       syncEngineUI(r.resident);
+      refreshStatus();
       const freeMb = r.free && r.free.vram_free_mb != null ? `，可用显存 ${r.free.vram_free_mb} MB` : '';
       toast('显存已热卸载' + freeMb, 'ok');
     } catch (e) { toast('释放显存失败：' + e.message, 'err'); }
@@ -2351,10 +3185,17 @@ function bindGlobal() {
       const r = await api('/api/resident/stop', { method: 'POST' });
       if (S.status) S.status.resident = r.resident;
       syncEngineUI(r.resident);
+      refreshStatus();
       toast('已停止常驻服务进程', 'ok');
     } catch (e) { toast('停止进程失败：' + e.message, 'err'); }
   });
   $('#chipQueue').addEventListener('click', openQueueModal);
+  $('#chipGpu').addEventListener('click', () => {
+    if (window.TelaSetup) window.TelaSetup.open(S.status);
+  });
+  $('#btnOpenSetup')?.addEventListener('click', () => {
+    if (window.TelaSetup) window.TelaSetup.open(S.status);
+  });
   $('#btnClearQueue').addEventListener('click', clearQueuedJobs);
   $('#queueModalBody').addEventListener('click', async (e) => {
     const watchBtn = e.target.closest('[data-qwatch]');
@@ -2467,6 +3308,15 @@ function bindGlobal() {
   });
 
   $('#gallery').addEventListener('click', (e) => {
+    const reuseBtn = e.target.closest('[data-outreuse]');
+    if (reuseBtn) {
+      e.stopPropagation();
+      const f = S.outputs[Number(reuseBtn.dataset.outreuse)];
+      const j = findJobForOutput(f);
+      if (j) reuseJob(j, false);
+      else toast('未找到该成片对应的任务参数', 'err');
+      return;
+    }
     const el = e.target.closest('.thumb');
     if (el) openPreview(Number(el.dataset.out));
   });
@@ -2489,10 +3339,48 @@ function bindGlobal() {
     if (!b) return;
     const f = S.uploads[Number(b.dataset.addref)];
     if (!f) return;
-    S.refs.push({ path: f.path, name: f.name, kind: f.kind, size: '', window: '' });
+    S.refs.push({ path: f.path, name: f.name, kind: f.kind, stored: f.stored || '', url: f.url || '', size: '', window: '' });
     renderForm(); schedulePreview();
     toast('已加入参考素材', 'ok');
   });
+
+  $('#paramForm').addEventListener('mouseover', (e) => {
+    const thumb = e.target.closest('.ref-thumb');
+    const img = thumb && thumb.querySelector('img');
+    if (!img || !img.getAttribute('src')) return;
+    let pop = $('#refHoverPreview');
+    if (!pop) {
+      pop = document.createElement('div');
+      pop.id = 'refHoverPreview';
+      pop.className = 'ref-hover-pop hidden';
+      pop.innerHTML = '<img>';
+      document.body.appendChild(pop);
+    }
+    const popImg = pop.querySelector('img');
+    const place = () => {
+      const r = thumb.getBoundingClientRect();
+      const pw = pop.offsetWidth || 334;
+      const ph = pop.offsetHeight || 334;
+      const left = r.right + 10 + pw <= window.innerWidth - 8 ? r.right + 10 : Math.max(8, r.left - pw - 10);
+      const top = Math.max(8, Math.min(r.top, window.innerHeight - ph - 8));
+      pop.style.left = left + 'px';
+      pop.style.top = top + 'px';
+    };
+    popImg.onload = place;
+    popImg.src = img.src;
+    pop.classList.remove('hidden');
+    place();
+  });
+  $('#paramForm').addEventListener('mouseout', (e) => {
+    const thumb = e.target.closest('.ref-thumb');
+    if (!thumb || (e.relatedTarget && thumb.contains(e.relatedTarget))) return;
+    const pop = $('#refHoverPreview');
+    if (pop) pop.classList.add('hidden');
+  });
+  window.addEventListener('scroll', () => {
+    const pop = $('#refHoverPreview');
+    if (pop) pop.classList.add('hidden');
+  }, true);
 
   // 弹层与快捷键
   document.addEventListener('click', (e) => {
@@ -2502,8 +3390,7 @@ function bindGlobal() {
     }
     if (e.target.dataset && e.target.dataset.close !== undefined) {
       closeModal();
-      $('#previewModal').classList.add('hidden');
-      $('#previewBody').innerHTML = '';
+      closePreviewModal();
       $('#queueModal').classList.add('hidden');
     }
   });
@@ -2514,8 +3401,7 @@ function bindGlobal() {
         return;
       }
       closeModal();
-      $('#previewModal').classList.add('hidden');
-      $('#previewBody').innerHTML = '';
+      closePreviewModal();
       $('#queueModal').classList.add('hidden');
     }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
@@ -2525,9 +3411,17 @@ function bindGlobal() {
 
   // 全局拖放上传
   let dragDepth = 0;
+  const globalDropMsg = () => {
+    if (S.scenario === 'upscale') return '松开鼠标上传并设为输入文件';
+    const scn = S.schema && S.schema.scenarios && S.schema.scenarios.find((s) => s.id === S.scenario);
+    if (scn && scn.hide && scn.hide.includes('refs')) return '松开鼠标上传到素材库';
+    return '松开鼠标上传并加入参考素材';
+  };
   document.addEventListener('dragenter', (e) => {
     if (e.dataTransfer && Array.from(e.dataTransfer.types || []).includes('Files')) {
       dragDepth++;
+      const box = $('#globalDrop .drop-overlay-box');
+      if (box) box.textContent = globalDropMsg();
       $('#globalDrop').classList.remove('hidden');
     }
   });
@@ -2541,10 +3435,16 @@ function bindGlobal() {
   document.addEventListener('drop', async (e) => {
     dragDepth = 0;
     $('#globalDrop').classList.add('hidden');
-    if (e.target.closest && e.target.closest('#refDrop')) return;
+    if (e.target.closest && (e.target.closest('#refDrop') || e.target.closest('[data-filepick]'))) return;
     if (e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files.length) {
       e.preventDefault();
-      await uploadFiles(e.dataTransfer.files, true);
+      if (S.scenario === 'upscale') {
+        await uploadFileForField(e.dataTransfer.files[0], 'input');
+      } else {
+        const scn = S.schema && S.schema.scenarios && S.schema.scenarios.find((s) => s.id === S.scenario);
+        const asRef = !(scn && scn.hide && scn.hide.includes('refs'));
+        await uploadFiles(e.dataTransfer.files, asRef);
+      }
     }
   });
 
@@ -2573,23 +3473,25 @@ function bindGlobal() {
     if (!f) return;
     try {
       await api('/api/outputs/' + encodeURIComponent(f.name), { method: 'DELETE' });
-      $('#previewModal').classList.add('hidden');
-      $('#previewBody').innerHTML = '';
+      closePreviewModal();
       loadOutputs();
       toast('文件已删除');
     } catch (e) { toast('删除失败：' + e.message, 'err'); }
+  });
+  $('#previewReuseParams').addEventListener('click', () => {
+    const j = findJobForOutput(S.previewFile);
+    if (!j) return toast('未找到该成片对应的任务参数', 'err');
+    closePreviewModal();
+    reuseJob(j, false);
   });
   $('#previewReuse').addEventListener('click', () => {
     const f = S.previewFile;
     if (!f) return;
     const full = (S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '')) + '/' + f.name;
-    S.form.input = full;
     applyScenario('upscale', false);
     S.form.input = full;
-    const el = $('#f_input');
-    if (el) el.value = full;
-    $('#previewModal').classList.add('hidden');
-    $('#previewBody').innerHTML = '';
+    renderForm();
+    closePreviewModal();
     schedulePreview();
     toast('已设为超分输入');
   });
@@ -2597,6 +3499,188 @@ function bindGlobal() {
   $('#tab-uploads').querySelector('label.btn').addEventListener('click', (e) => {
     e.preventDefault();
     pickFiles(false);
+  });
+}
+
+// ─────────────────────────────────────────────────────────
+// 右侧竖排工具栏 & 用户模板抽屉
+// ─────────────────────────────────────────────────────────
+const RIGHT_RAIL_TABS = [
+  {
+    id: 'templates',
+    label: '模板',
+    title: '用户模板',
+    icon: '<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M19 21l-7-5-7 5V5a2 2 0 0 1 2-2h10a2 2 0 0 1 2 2z"/></svg>',
+    render: renderTemplatesDrawer,
+  },
+];
+
+function syncTopbarOffset() {
+  const topbar = $('.topbar');
+  if (topbar) {
+    document.documentElement.style.setProperty('--topbar-h', `${topbar.offsetHeight}px`);
+  }
+}
+
+function initRightRail() {
+  const rail = $('#rightRail');
+  if (!rail) return;
+  syncTopbarOffset();
+  window.addEventListener('resize', syncTopbarOffset);
+
+  rail.innerHTML = RIGHT_RAIL_TABS.map((t) => (
+    `<button type="button" class="rail-btn" data-rail="${esc(t.id)}" title="${esc(t.title)}">`
+    + `${t.icon}<span>${esc(t.label)}</span></button>`
+  )).join('');
+
+  rail.addEventListener('click', (e) => {
+    const btn = e.target.closest('[data-rail]');
+    if (btn) toggleRightDrawer(btn.dataset.rail);
+  });
+  $('#btnCloseDrawer')?.addEventListener('click', () => toggleRightDrawer(null));
+  $('#drawerBackdrop')?.addEventListener('click', () => toggleRightDrawer(null));
+  document.addEventListener('keydown', (e) => {
+    if (e.key === 'Escape' && S.activeRail) toggleRightDrawer(null);
+  });
+}
+
+function toggleRightDrawer(tabId) {
+  const next = !tabId || S.activeRail === tabId ? null : tabId;
+  S.activeRail = next;
+  const app = $('#app');
+  const drawer = $('#rightDrawer');
+  app.classList.toggle('drawer-open', !!next);
+  drawer.classList.toggle('open', !!next);
+  drawer.setAttribute('aria-hidden', next ? 'false' : 'true');
+  $$('[data-rail]').forEach((b) => b.classList.toggle('on', b.dataset.rail === next));
+  if (!next) return;
+
+  const tab = RIGHT_RAIL_TABS.find((t) => t.id === next);
+  if (tab) {
+    $('#drawerTitle').textContent = tab.title;
+    tab.render($('#drawerBody'));
+  }
+}
+
+async function loadTemplates() {
+  try {
+    const r = await api('/api/templates');
+    S.templates = Array.isArray(r.templates) ? r.templates : [];
+    if (S.activeRail === 'templates') renderTemplatesDrawer($('#drawerBody'));
+  } catch (_) {}
+}
+
+function tplSummary(tpl) {
+  const s = tpl?.snapshot || {};
+  const f = s.form || {};
+  const bits = [];
+  if (tpl?.useCount > 0) bits.push(`已用 ${tpl.useCount} 次`);
+  if (f.size) bits.push(f.size);
+  if (f.frames) bits.push(`${f.frames} 帧`);
+  if (f.steps) bits.push(`${f.steps} 步`);
+  else if (f.knots) {
+    const k = String(f.knots).split(',').filter((x) => x.trim() !== '').length;
+    if (k >= 2) bits.push(`${k - 1} 步`);
+  }
+  if (f.sampler) bits.push(f.sampler);
+  if (f.vramBudget && f.vramBudget !== 'auto' && f.vramBudget !== '8gb') bits.push(f.vramBudget.toUpperCase());
+  return bits.join(' · ') || '默认参数';
+}
+
+function hasTelaAccel(tpl) {
+  const s = tpl?.snapshot || {};
+  const f = s.form || {};
+  if (s.scenario === 'upscale') return false;
+  return s.accelMode === 'tela' || f.spark === true || f.cudaGraph === 'on' || f.cudaGraph === 'auto' || f.swigluQuant === true;
+}
+
+const TELA_ICON = '<svg width="11" height="11" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><path d="M13 2L4 14h7l-1 8 9-12h-7l1-8z"/></svg>';
+
+function renderTemplatesDrawer(body) {
+  if (!body) return;
+  const listHtml = S.templates.length
+    ? S.templates.map((t) => {
+        const prompt = (t.snapshot?.form?.prompt || '').trim();
+        const telaBadge = hasTelaAccel(t)
+          ? `<span class="tpl-tag tela" title="已启用 Tela 加速（Spark / CUDA Graph / SwiGLU）">${TELA_ICON}Tela</span>`
+          : '';
+        const tags = telaBadge
+          + (t.builtin ? '<span class="tpl-tag builtin">内置</span>' : '')
+          + `<span class="tpl-tag">${esc(t.scenario || t.snapshot?.scenario || 't2v')}</span>`;
+        const acts = t.builtin
+          ? '<button type="button" class="btn sm primary" data-tpl-act="apply">应用</button>'
+          : '<button type="button" class="btn sm primary" data-tpl-act="apply">应用</button>'
+            + '<button type="button" class="btn sm ghost" data-tpl-act="update">覆盖</button>'
+            + '<button type="button" class="btn sm danger" data-tpl-act="del">删除</button>';
+        return `<div class="tpl-card" data-tpl="${esc(t.id)}"${prompt ? ` title="${esc(prompt)}"` : ''}>`
+          + `<div class="tpl-row"><span class="tpl-name" title="${esc(t.name)}">${esc(t.name)}</span><div class="tpl-acts">${acts}</div></div>`
+          + `<div class="tpl-row"><span class="tpl-meta">${esc(tplSummary(t))}</span><span class="tpl-tags">${tags}</span></div>`
+          + `</div>`;
+      }).join('')
+    : '<div class="empty"><p>暂无用户模板</p><span>可将左侧当前生成设置存为模板</span></div>';
+
+  body.innerHTML = `<div class="tpl-save-bar">`
+    + `<input type="text" id="tplNameInput" maxlength="80" placeholder="输入模板名称…">`
+    + `<button type="button" class="btn sm primary" id="btnSaveTpl">存为模板</button>`
+    + `</div>`
+    + `<div class="tpl-list">${listHtml}</div>`;
+
+  const saveNew = async () => {
+    const input = $('#tplNameInput');
+    const name = (input?.value || '').trim();
+    if (!name) return toast('请输入模板名称', 'err');
+    try {
+      const r = await api('/api/templates', {
+        method: 'POST',
+        body: { name, scenario: S.scenario, snapshot: buildDraftPayload() },
+      });
+      S.templates = r.templates || [];
+      renderTemplatesDrawer(body);
+      toast(`已保存模板：${name}`, 'ok');
+    } catch (e) { toast('保存失败：' + e.message, 'err'); }
+  };
+
+  $('#btnSaveTpl').addEventListener('click', saveNew);
+  $('#tplNameInput').addEventListener('keydown', (e) => {
+    if (e.key === 'Enter') { e.preventDefault(); saveNew(); }
+  });
+
+  body.querySelector('.tpl-list').addEventListener('click', async (e) => {
+    const btn = e.target.closest('[data-tpl-act]');
+    if (!btn) return;
+    const card = btn.closest('[data-tpl]');
+    const tpl = S.templates.find((t) => t.id === card?.dataset.tpl);
+    if (!tpl) return;
+    const act = btn.dataset.tplAct;
+    if (act === 'apply') {
+      applySnapshot(tpl.snapshot, false, { builtin: !!tpl.builtin });
+      toast(`已应用模板：${tpl.name}`, 'ok');
+      api(`/api/templates/${encodeURIComponent(tpl.id)}/use`, { method: 'POST' })
+        .then((r) => {
+          if (r && Array.isArray(r.templates)) {
+            S.templates = r.templates;
+            if (S.activeRail === 'templates') renderTemplatesDrawer(body);
+          }
+        })
+        .catch(() => {});
+    } else if (act === 'update') {
+      try {
+        const r = await api('/api/templates', {
+          method: 'POST',
+          body: { id: tpl.id, name: tpl.name, scenario: S.scenario, snapshot: buildDraftPayload() },
+        });
+        S.templates = r.templates || [];
+        renderTemplatesDrawer(body);
+        toast(`已更新模板：${tpl.name}`, 'ok');
+      } catch (err) { toast('更新失败：' + err.message, 'err'); }
+    } else if (act === 'del') {
+      try {
+        const r = await api(`/api/templates/${encodeURIComponent(tpl.id)}`, { method: 'DELETE' });
+        S.templates = r.templates || [];
+        renderTemplatesDrawer(body);
+        toast(`已删除模板：${tpl.name}`);
+      } catch (err) { toast('删除失败：' + err.message, 'err'); }
+    }
   });
 }
 

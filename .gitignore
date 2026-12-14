@@ -1,6 +1,10 @@
 node_modules/
 .draft.json
 .jobs.json
+.templates.json
+.templates.usage.json
+.tela-web.json
 .*.tmp.*
 .agents/
 .yoyo/
+/tela/

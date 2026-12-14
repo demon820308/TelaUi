@@ -1,4 +1,4 @@
-'use strict';
+﻿'use strict';
 const http = require('http');
 const fs = require('fs');
 const os = require('os');
@@ -7,6 +7,7 @@ const { URL } = require('url');
 const { spawn } = require('child_process');
 const cfg = require('./config');
 const { JobManager } = require('./jobs');
+const workflowModel = require('./workflow');
 const {
   PARAMS,
   GROUPS,
@@ -28,7 +29,7 @@ const {
 } = require('./cmdbuilder');
 
 const jobs = new JobManager();
-const STORYBOARD_DIR = path.join(cfg.UPLOAD_DIR, 'storyboards');
+const getStoryboardDir = () => path.join(cfg.UPLOAD_DIR, 'storyboards');
 const MIME = {
   '.html': 'text/html; charset=utf-8',
   '.js': 'text/javascript; charset=utf-8',
@@ -45,6 +46,12 @@ const MIME = {
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.m4a': 'audio/mp4',
+  '.mjs': 'text/javascript; charset=utf-8',
+  '.woff2': 'font/woff2',
+  '.woff': 'font/woff',
+  '.ttf': 'font/ttf',
+  '.ico': 'image/x-icon',
+  '.wasm': 'application/wasm',
   '.safetensors': 'application/octet-stream',
 };
 
@@ -202,6 +209,208 @@ function serveFile(req, res, filePath, { download = false } = {}) {
 // ── 状态缓存与本地资产扫描 ──────────────────────────
 let statusCache = { at: 0, data: null };
 let capCache = null;
+let releaseCache = { at: 0, data: null };
+const RELEASE_TTL = 10 * 60 * 1000;
+
+const ALLOWED_DOWNLOAD_HOSTS = new Set([
+  'github.com',
+  'api.github.com',
+  'objects.githubusercontent.com',
+  'release-assets.githubusercontent.com',
+  'raw.githubusercontent.com',
+]);
+
+let installTask = {
+  state: 'idle', // idle | downloading | extracting | done | error
+  progress: 0,
+  downloadedBytes: 0,
+  totalBytes: 0,
+  message: '',
+  targetDir: '',
+  error: null,
+};
+
+function assertAllowedDownloadUrl(rawUrl) {
+  const u = new URL(rawUrl);
+  if (u.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(u.hostname)) {
+    throw new Error(`不允许的下载域名: ${u.hostname}`);
+  }
+  return u;
+}
+
+async function fetchAllowlisted(rawUrl, maxRedirects = 6, timeoutMs = 0) {
+  let cur = rawUrl;
+  for (let i = 0; i <= maxRedirects; i++) {
+    assertAllowedDownloadUrl(cur);
+    const opts = {
+      redirect: 'manual',
+      headers: { 'User-Agent': 'TelaUi-Setup/1.0' },
+    };
+    if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
+      opts.signal = AbortSignal.timeout(timeoutMs);
+    }
+    const resp = await fetch(cur, opts);
+    if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
+      cur = new URL(resp.headers.get('location'), cur).toString();
+      continue;
+    }
+    return resp;
+  }
+  throw new Error('下载重定向次数过多');
+}
+
+function parseVersionNums(v) {
+  const m = String(v || '').match(/(\d+)\.(\d+)(?:\.(\d+))?/);
+  if (!m) return null;
+  return [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
+}
+
+function compareSemver(a, b) {
+  const pa = parseVersionNums(a);
+  const pb = parseVersionNums(b);
+  if (!pa || !pb) return null;
+  for (let i = 0; i < 3; i++) {
+    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
+  }
+  return 0;
+}
+
+async function fetchLatestRelease(force = false) {
+  if (!force && releaseCache.data && Date.now() - releaseCache.at < RELEASE_TTL) {
+    return releaseCache.data;
+  }
+  try {
+    const resp = await fetchAllowlisted('https://api.github.com/repos/sfumato-ai/tela/releases/latest', 4, 4000);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const json = await resp.json();
+    const tag = String(json.tag_name || '').trim();
+    const out = {
+      ok: !!tag,
+      latestVersion: tag,
+      releaseUrl: json.html_url || 'https://github.com/sfumato-ai/tela/releases/latest',
+      error: null,
+    };
+    releaseCache = { at: Date.now(), data: out };
+    return out;
+  } catch (e) {
+    return { ok: false, latestVersion: '', releaseUrl: 'https://github.com/sfumato-ai/tela/releases/latest', error: e.message || '检查失败' };
+  }
+}
+
+function findFileRecursive(dir, filename) {
+  const entries = fs.readdirSync(dir, { withFileTypes: true });
+  for (const e of entries) {
+    const full = path.join(dir, e.name);
+    if (e.isFile() && e.name.toLowerCase() === filename.toLowerCase()) return full;
+    if (e.isDirectory()) {
+      const hit = findFileRecursive(full, filename);
+      if (hit) return hit;
+    }
+  }
+  return null;
+}
+
+function copyDirMerge(src, dest) {
+  fs.mkdirSync(dest, { recursive: true });
+  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
+    const s = path.join(src, e.name);
+    const d = path.join(dest, e.name);
+    if (e.isDirectory()) copyDirMerge(s, d);
+    else if (e.isFile()) fs.copyFileSync(s, d);
+  }
+}
+
+async function runOneClickInstall(targetHome, cudaVariant) {
+  const variant = cudaVariant === 'cu128' ? 'cu128' : 'cu134';
+  const zipName = `tela-windows-x86_64-${variant}.zip`;
+  const downloadUrl = `https://github.com/sfumato-ai/tela/releases/latest/download/${zipName}`;
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tela-install-'));
+  const zipPath = path.join(tmpRoot, zipName);
+  const extractDir = path.join(tmpRoot, 'extracted');
+
+  installTask = {
+    state: 'downloading',
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    message: `正在连接 GitHub Releases (${zipName})…`,
+    targetDir: targetHome,
+    error: null,
+  };
+
+  try {
+    const resp = await fetchAllowlisted(downloadUrl);
+    if (!resp.ok || !resp.body) {
+      throw new Error(`下载失败: HTTP ${resp.status}`);
+    }
+    const total = Number(resp.headers.get('content-length') || 0);
+    installTask.totalBytes = total;
+    installTask.message = `正在下载 ${zipName}…`;
+
+    const ws = fs.createWriteStream(zipPath);
+    const reader = resp.body.getReader();
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        ws.write(Buffer.from(value));
+        installTask.downloadedBytes = received;
+        if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
+      }
+    } finally {
+      await new Promise((res) => ws.end(res));
+    }
+
+    installTask.state = 'extracting';
+    installTask.progress = 88;
+    installTask.message = '正在解压 tela.exe…';
+
+    fs.mkdirSync(extractDir, { recursive: true });
+    await new Promise((resolve, reject) => {
+      const ps = spawn('powershell', [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+      ], { windowsHide: true });
+      let err = '';
+      ps.stderr.on('data', (c) => { err += c; });
+      ps.on('error', reject);
+      ps.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `解压退出码 ${code}`))));
+    });
+
+    const exeFound = findFileRecursive(extractDir, 'tela.exe');
+    if (!exeFound) throw new Error('压缩包中未找到 tela.exe');
+
+    const binDir = path.join(targetHome, 'bin');
+    fs.mkdirSync(binDir, { recursive: true });
+    // Windows 下若常驻进程占用了旧 tela.exe，先停止再覆盖
+    if (jobs.resident && jobs.resident.proc) {
+      await jobs.stopResident();
+    }
+    fs.copyFileSync(exeFound, path.join(binDir, 'tela.exe'));
+    const presetsSrc = findFileRecursive(extractDir, 'default.txt');
+    if (presetsSrc && path.basename(path.dirname(presetsSrc)).toLowerCase() === 'presets') {
+      copyDirMerge(path.dirname(presetsSrc), path.join(targetHome, 'presets'));
+    }
+
+    cfg.saveUserConfig({ telaHome: targetHome });
+    capCache = null;
+    statusCache = { at: 0, data: null };
+
+    installTask.state = 'done';
+    installTask.progress = 100;
+    installTask.message = `安装完成：${path.join(binDir, 'tela.exe')}`;
+  } catch (e) {
+    installTask.state = 'error';
+    installTask.error = e.message || String(e);
+    installTask.message = `安装失败：${installTask.error}`;
+  } finally {
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
+  }
+}
 const STATUS_TTL = 4000;
 jobs.on('asset:changed', () => { statusCache.at = 0; });
 
@@ -284,11 +493,11 @@ function normalizeShotsPayload(raw) {
 
 function listStoryboards() {
   let entries = [];
-  try { entries = fs.readdirSync(STORYBOARD_DIR, { withFileTypes: true }); } catch (_) { return []; }
+  try { entries = fs.readdirSync(getStoryboardDir(), { withFileTypes: true }); } catch (_) { return []; }
   const out = [];
   for (const e of entries) {
     if (!e.isFile() || !/\.json$/i.test(e.name)) continue;
-    const full = path.join(STORYBOARD_DIR, e.name);
+    const full = path.join(getStoryboardDir(), e.name);
     let st;
     try { st = fs.statSync(full); } catch (_) { continue; }
     let count = 0;
@@ -309,25 +518,497 @@ function listStoryboards() {
 
 function detectCapabilities(force) {
   if (!force && capCache) return Promise.resolve(capCache);
+  const emptyCaps = { controlnet: false, refmod: false, shots: false, quantize: false };
+  if (!fs.existsSync(cfg.TELA_HOME) || !fs.existsSync(cfg.TELA_BIN)) {
+    return Promise.resolve(emptyCaps);
+  }
   return new Promise((resolve) => {
     const p = spawn(cfg.TELA_BIN, ['--help'], { cwd: cfg.TELA_HOME, windowsHide: true });
     let out = '';
     p.stdout.on('data', (c) => { out += c; });
     p.stderr.on('data', (c) => { out += c; });
     p.on('error', () => {
-      capCache = { controlnet: false, refmod: false, shots: false, quantize: false };
-      resolve(capCache);
+      resolve(emptyCaps);
     });
     p.on('close', () => {
-      capCache = {
+      const caps = {
         controlnet: /(?:^|\s)--controlnet\b|(?:^|\s)--control\b/i.test(out),
         refmod: /(?:^|\s)tela\s+refmod\b|--refmod\b/i.test(out),
         shots: /--shots\b/i.test(out),
         quantize: /(?:^|\s)tela\s+quantize\b/i.test(out),
       };
-      resolve(capCache);
+      if (out.trim()) capCache = caps;
+      resolve(caps);
     });
   });
+}
+
+const BUILTIN_TEMPLATES = [
+  {
+    id: 'builtin_t2v_draft',
+    name: '文生视频 · LightX2V 4 步',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'steps',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 4,
+        cfg: 1.0,
+        shift: '6/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_8step',
+    name: '文生视频 · Turbo 8 步',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'fl2va8',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 8,
+        cfg: 1.0,
+        shift: '6/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_pih3_4step',
+    name: '文生视频 · pi-H3 4 步',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'pih3_4',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pi_h3_4step_dwd_adapter_int8_convrot.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        dwdAdapter: 'pi_h3_4step_dwd_adapter_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'piflow',
+        steps: 4,
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_pih3_2step',
+    name: '文生视频 · pi-H3 2 步',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'pih3_2',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pi_h3_2step_dwd_adapter_int8_convrot.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        dwdAdapter: 'pi_h3_2step_dwd_adapter_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'piflow',
+        steps: 2,
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_i2v_pika6',
+    name: '参考生成 · Pika 6 步',
+    scenario: 'i2v',
+    builtin: true,
+    snapshot: {
+      scenario: 'i2v',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_multiref_fusion',
+    name: '多参考融合 · Pika 6 步',
+    scenario: 'multiref',
+    builtin: true,
+    snapshot: {
+      scenario: 'multiref',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        refTokens: 'full',
+        refVlmDrop: true,
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_swap_character',
+    name: '角色替换 · Pika 6 步原声',
+    scenario: 'swap',
+    builtin: true,
+    snapshot: {
+      scenario: 'swap',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'forced',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_int4_low_vram',
+    name: '文生视频 · INT4 模型 8 步',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'fl2va8',
+      accelMode: 'tela',
+      seedMode: 'random',
+      quant: {},
+      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'branch' }],
+      form: {
+        checkpoint: 'minimax-h3-fl2va-int4.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int4.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 8,
+        cfg: 1.0,
+        shift: '6/3',
+        vramBudget: '6gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_keyframe_transition',
+    name: '首尾帧 · Turbo 8 步过渡',
+    scenario: 'keyframe',
+    builtin: true,
+    snapshot: {
+      scenario: 'keyframe',
+      engineMode: 'hud',
+      scheduleMode: 'fl2va8',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 8,
+        cfg: 1.0,
+        shift: '6/3',
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_teacache_25',
+    name: '文生视频 · 25 步 TeaCache',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'fl2va25',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 25,
+        cfg: 1.0,
+        shift: '6/3',
+        lorasExplicitNone: true,
+        loraNone: true,
+        vramBudget: '8gb',
+        spark: true,
+        stepCache: 'tea',
+        stepCacheThresh: 0.3,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_i2v_int4_low_vram',
+    name: '参考生成 · INT4 模型 Pika 6 步',
+    scenario: 'i2v',
+    builtin: true,
+    snapshot: {
+      scenario: 'i2v',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      quant: {},
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'branch' }],
+      form: {
+        checkpoint: 'minimax-h3-ref2va-int4.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int4.safetensors',
+        audio: 'generate',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '6gb',
+        spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_i2v_baseline_25',
+    name: '参考生成 · 25 步基线 (无加速)',
+    scenario: 'i2v',
+    builtin: true,
+    snapshot: {
+      scenario: 'i2v',
+      engineMode: 'hud',
+      scheduleMode: 'ref2va25',
+      accelMode: 'normal',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 25,
+        cfg: 1.0,
+        shift: '12/3',
+        lorasExplicitNone: true,
+        loraNone: true,
+        vramBudget: '8gb',
+        spark: false,
+        stepCache: 'off',
+        cudaGraph: 'off',
+        swigluQuant: false,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_baseline_25',
+    name: '文生视频 · 25 步基线 (无加速)',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'steps',
+      accelMode: 'normal',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 25,
+        cfg: 1.0,
+        shift: '6/3',
+        lorasExplicitNone: true,
+        loraNone: true,
+        vramBudget: '8gb',
+        spark: false,
+        stepCache: 'off',
+        cudaGraph: 'off',
+        swigluQuant: false,
+      },
+    },
+  },
+  {
+    id: 'builtin_still_hq',
+    name: '纯图片生成 · 高清静帧',
+    scenario: 'still',
+    builtin: true,
+    snapshot: {
+      scenario: 'still',
+      engineMode: 'hud',
+      scheduleMode: '',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        checkpoint: 'minimax_h3_image_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        frames: 1,
+        audio: 'none',
+        outputExt: '.png',
+        imageVae: 'auto',
+        sampler: 'lcm',
+        steps: 8,
+        cfg: 1.0,
+        vramBudget: '8gb',
+        spark: true,
+        cudaGraph: 'auto',
+      },
+    },
+  },
+  {
+    id: 'builtin_upscale_2x',
+    name: '视频超分 · 2x 放大 (RelayVSR)',
+    scenario: 'upscale',
+    builtin: true,
+    snapshot: {
+      scenario: 'upscale',
+      engineMode: 'hud',
+      scheduleMode: '',
+      accelMode: 'normal',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        upscaler: 'relayvsr',
+        upscalerScale: 2,
+        upscalerQuant: 'int8',
+        vramBudget: '8gb',
+        frames: 0,
+        audio: 'none',
+      },
+    },
+  },
+];
+
+function usageFilePath() {
+  return path.join(path.dirname(cfg.TEMPLATES_FILE), `${path.basename(cfg.TEMPLATES_FILE, '.json')}.usage.json`);
+}
+
+function readUsageMap() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(usageFilePath(), 'utf8'));
+    return raw && typeof raw === 'object' && !Array.isArray(raw) ? raw : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function readTemplates() {
+  try {
+    const raw = JSON.parse(fs.readFileSync(cfg.TEMPLATES_FILE, 'utf8'));
+    if (!Array.isArray(raw)) return [];
+    return raw.filter((t) => t && typeof t === 'object' && t.id && t.name && t.snapshot);
+  } catch (_) {
+    return [];
+  }
+}
+
+function allTemplates() {
+  const usage = readUsageMap();
+  const userList = readTemplates().map((t, i) => ({
+    ...t,
+    _order: i,
+    useCount: Number(usage[t.id]?.count || 0),
+    lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
+  }));
+  const builtinList = BUILTIN_TEMPLATES.map((t, i) => ({
+    ...t,
+    _order: i,
+    useCount: Number(usage[t.id]?.count || 0),
+    lastUsedAt: Number(usage[t.id]?.lastUsedAt || 0),
+  }));
+  return [...userList, ...builtinList]
+    .sort((a, b) => {
+      if (b.useCount !== a.useCount) return b.useCount - a.useCount;
+      if (b.lastUsedAt !== a.lastUsedAt) return b.lastUsedAt - a.lastUsedAt;
+      if (!!a.builtin !== !!b.builtin) return a.builtin ? 1 : -1;
+      if (!a.builtin && !b.builtin) return (b.updatedAt || 0) - (a.updatedAt || 0);
+      return a._order - b._order;
+    })
+    .map(({ _order, ...t }) => t);
 }
 
 function scanPresets() {
@@ -360,11 +1041,51 @@ function scanPresets() {
       name,
       file: e.name,
       path: full.replace(/\\/g, '/'),
+      keys: kv,
       summary: bits.join(' · '),
       label: bits.length ? `${name} · ${bits.join(' · ')}` : name,
     });
   }
   return out.sort((a, b) => (a.name === 'default' ? -1 : b.name === 'default' ? 1 : a.name.localeCompare(b.name)));
+}
+
+/** 预设映射：名称 → 预设文件里的键值对（供工作流编译器展开预设） */
+function presetMap() {
+  const out = {};
+  for (const p of scanPresets()) {
+    if (p.keys) out[p.value] = p.keys;
+  }
+  return out;
+}
+
+/** 列出已保存的工作流 */
+function listWorkflows() {
+  let entries = [];
+  try { entries = fs.readdirSync(cfg.WORKFLOWS_DIR, { withFileTypes: true }); } catch (e) { return []; }
+  const out = [];
+  for (const e of entries) {
+    if (!e.isFile() || !/\.json$/i.test(e.name)) continue;
+    const full = path.join(cfg.WORKFLOWS_DIR, e.name);
+    let st = null;
+    try { st = fs.statSync(full); } catch (_) { continue; }
+    let meta = {};
+    try {
+      const d = JSON.parse(fs.readFileSync(full, 'utf8'));
+      meta = {
+        name: d.name || e.name.replace(/\.json$/i, ''),
+        savedAt: d.savedAt || st.mtimeMs,
+        nodeCount: (d.graph?.nodes || []).length,
+      };
+    } catch (_) { /* 解析失败仍列出文件，由前端提示 */ }
+    out.push({
+      file: e.name,
+      name: meta.name || e.name.replace(/\.json$/i, ''),
+      savedAt: meta.savedAt || st.mtimeMs,
+      nodeCount: meta.nodeCount || 0,
+      bytes: st.size,
+    });
+  }
+  return out.sort((a, b) => b.savedAt - a.savedAt);
 }
 
 function collectModelRoots(doctorData) {
@@ -457,12 +1178,141 @@ function scanLocalAssets(doctorData) {
     platoKeys: scanSubdirModels(roots, 'plato_keys'),
     modelPatches: scanSubdirModels(roots, 'model_patches'),
     vaes,
+    // ComfyUI 的 VAELoader 同时列 vae 与 vae_approx；tela --image-vae 接受任意路径
+    vaeApprox: scanSubdirModels(roots, 'vae_approx'),
+    // 放大器权重分处多个目录，--upscaler 接受 name 或 path
+    upscaleModels: [
+      ...scanSubdirModels(roots, 'latent_upscale_models'),
+      ...scanSubdirModels(roots, 'h3_latent_upscalers'),
+      ...scanSubdirModels(roots, 'SEEDVR2'),
+    ],
     actScales: scanActScales(),
     roots: roots.map((r) => r.replace(/\\/g, '/')),
   };
 }
 
+function execQuick(cmd, args, timeoutMs = 3000) {
+  return new Promise((resolve) => {
+    let out = '';
+    let settled = false;
+    const done = (ok) => {
+      if (settled) return;
+      settled = true;
+      clearTimeout(timer);
+      resolve({ ok, out: out.trim() });
+    };
+    let p;
+    try {
+      p = spawn(cmd, args, { windowsHide: true });
+    } catch (_) {
+      return resolve({ ok: false, out: '' });
+    }
+    const timer = setTimeout(() => { try { p.kill(); } catch (_) {} done(false); }, timeoutMs);
+    p.stdout.on('data', (c) => { out += c; });
+    p.stderr.on('data', (c) => { out += c; });
+    p.on('error', () => done(false));
+    p.on('close', (code) => done(code === 0));
+  });
+}
+
+function hasCheckpointFiles(root) {
+  for (const sub of ['diffusion_models', 'checkpoints', '']) {
+    const dir = sub ? path.join(root, sub) : root;
+    try {
+      const entries = fs.readdirSync(dir, { withFileTypes: true });
+      if (entries.some((e) => e.isFile() && /\.(safetensors|gguf|bin|pt)$/i.test(e.name))) return true;
+    } catch (_) {}
+  }
+  return false;
+}
+
+async function runSetupCheck() {
+  const paths = cfg.resolvePaths();
+  const homeExists = fs.existsSync(paths.telaHome);
+  const binExists = homeExists && fs.existsSync(paths.telaBin);
+  const [gpuRes, ffmpegRes, ffprobeRes, relInfo] = await Promise.all([
+    execQuick('nvidia-smi', ['--query-gpu=name,compute_cap,driver_version,memory.total', '--format=csv,noheader']),
+    execQuick('where', ['ffmpeg']),
+    execQuick('where', ['ffprobe']),
+    binExists ? fetchLatestRelease(false) : Promise.resolve(null),
+  ]);
+  let localVersion = (statusCache.data && statusCache.data.data && (statusCache.data.data.version || (statusCache.data.data.build && statusCache.data.data.build.version))) || '';
+  if (binExists && !localVersion) {
+    const verRes = await execQuick(paths.telaBin, ['--version'], 2000);
+    if (verRes.ok && verRes.out) {
+      const m = verRes.out.match(/\d+\.\d+(?:\.\d+)?/);
+      if (m) localVersion = m[0];
+    }
+  }
+  let updateInfo = null;
+  if (binExists && relInfo) {
+    const cmp = (localVersion && relInfo.latestVersion) ? compareSemver(relInfo.latestVersion, localVersion) : null;
+    updateInfo = {
+      localVersion,
+      latestVersion: relInfo.latestVersion || '',
+      isLatest: cmp !== null && cmp <= 0,
+      updateAvailable: cmp !== null && cmp > 0,
+      releaseUrl: relInfo.releaseUrl,
+      error: relInfo.error || null,
+    };
+  }
+  const gpuLines = gpuRes.ok && gpuRes.out ? gpuRes.out.split(/\r?\n/)[0].split(',').map((s) => s.trim()) : null;
+  const gpu = gpuLines && gpuLines.length >= 2
+    ? { ok: true, name: gpuLines[0], cc: gpuLines[1], driver: gpuLines[2] || '', memory: gpuLines[3] || '' }
+    : { ok: false };
+
+  const candidates = [
+    paths.modelsDir,
+    path.join(paths.telaHome, 'models'),
+    path.join(os.homedir(), '.tela', 'models'),
+    path.join(os.homedir(), 'ComfyUI', 'models'),
+    'K:\\ComfyUi\\ComfyUI\\ComfyUI\\models',
+  ].filter(Boolean);
+  const seen = new Set();
+  const detectedModelsDirs = [];
+  for (const c of candidates) {
+    const norm = path.resolve(c);
+    if (seen.has(norm)) continue;
+    seen.add(norm);
+    if (fs.existsSync(norm)) {
+      detectedModelsDirs.push({ path: norm, hasModels: hasCheckpointFiles(norm) });
+    }
+  }
+  return {
+    telaHome: paths.telaHome,
+    telaBin: paths.telaBin,
+    modelsDir: paths.modelsDir,
+    outputDir: paths.outputDir,
+    uploadDir: paths.uploadDir,
+    sources: paths.sources,
+    configFile: cfg.USER_CONFIG_FILE,
+    homeExists,
+    binExists,
+    setupState: !homeExists ? 'missing_home' : !binExists ? 'missing_bin' : 'ready',
+    gpu,
+    ffmpeg: ffmpegRes.ok,
+    ffprobe: ffprobeRes.ok,
+    detectedModelsDirs,
+    updateInfo,
+    dirErrors: cfg.ensureRuntimeDirs(),
+  };
+}
+
 function runDoctor() {
+  if (!fs.existsSync(cfg.TELA_HOME)) {
+    return Promise.resolve({
+      ok: false,
+      setupState: 'missing_home',
+      error: `未找到 Tela 主目录：${cfg.TELA_HOME}`,
+    });
+  }
+  if (!fs.existsSync(cfg.TELA_BIN)) {
+    return Promise.resolve({
+      ok: false,
+      setupState: 'missing_bin',
+      error: `未找到可执行文件：${cfg.TELA_BIN}`,
+    });
+  }
   return new Promise((resolve) => {
     const env = { ...process.env };
     if (cfg.TELA_MODELS_ENV) env.COMFYUI_MODELS = cfg.TELA_MODELS_ENV;
@@ -471,11 +1321,11 @@ function runDoctor() {
     let err = '';
     p.stdout.on('data', (c) => { out += c; });
     p.stderr.on('data', (c) => { err += c; });
-    p.on('error', (e) => resolve({ ok: false, error: `无法运行 tela: ${e.message}` }));
+    p.on('error', (e) => resolve({ ok: false, setupState: 'exec_error', error: `无法运行 tela: ${e.message}` }));
     p.on('close', (code) => {
-      if (code !== 0) return resolve({ ok: false, error: (err || `doctor 退出码 ${code}`).trim() });
-      try { resolve({ ok: true, data: JSON.parse(out) }); }
-      catch (e) { resolve({ ok: false, error: 'doctor 输出解析失败', raw: out.slice(0, 2000) }); }
+      if (code !== 0) return resolve({ ok: false, setupState: 'exec_error', error: (err || `doctor 退出码 ${code}`).trim() });
+      try { resolve({ ok: true, setupState: 'ok', data: JSON.parse(out) }); }
+      catch (e) { resolve({ ok: false, setupState: 'exec_error', error: 'doctor 输出解析失败', raw: out.slice(0, 2000) }); }
     });
   });
 }
@@ -486,9 +1336,16 @@ async function getStatus(force) {
   }
   const [r, capabilities] = await Promise.all([runDoctor(), detectCapabilities(force)]);
   const assets = scanLocalAssets(r.ok ? r.data : null);
+  const configInfo = {
+    telaHome: cfg.TELA_HOME,
+    telaBin: cfg.TELA_BIN,
+    modelsDir: cfg.TELA_MODELS_ENV,
+    outputDir: cfg.OUTPUT_DIR,
+    uploadDir: cfg.UPLOAD_DIR,
+  };
   const payload = r.ok
-    ? { ...r, assets, capabilities }
-    : { ok: false, error: r.error, assets, capabilities };
+    ? { ...r, assets, capabilities, config: configInfo }
+    : { ok: false, setupState: r.setupState, error: r.error, assets, capabilities, config: configInfo };
   statusCache = { at: Date.now(), data: payload };
   return payload;
 }
@@ -510,6 +1367,7 @@ function listOutputs() {
       url: '/files/' + encodeURIComponent(e.name),
       size: st.size,
       mtime: st.mtimeMs,
+      ctime: st.birthtimeMs || st.ctimeMs || st.mtimeMs,
       kind: ['.mp4', '.webm'].includes(ext) ? 'video' : 'image',
     });
   }
@@ -590,11 +1448,115 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true });
     }
 
-    // ── API: status ────────────────────────────────
+    // ── API: templates (用户模板) ──────────────────
+    if (pathname === '/api/templates' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, templates: allTemplates() });
+    }
+    if (pathname === '/api/templates' && method === 'POST') {
+      const body = await readJson(req, 4 * 1024 * 1024);
+      const name = typeof body?.name === 'string' ? body.name.trim().slice(0, 80) : '';
+      if (!name) return sendErr(res, 400, '模板名称不能为空');
+      if (!body.snapshot || typeof body.snapshot !== 'object' || Array.isArray(body.snapshot)) {
+        return sendErr(res, 400, '模板参数必须是 JSON 对象');
+      }
+      const reqId = typeof body.id === 'string' ? body.id.trim() : '';
+      if (BUILTIN_TEMPLATES.some((t) => t.id === reqId)) {
+        return sendErr(res, 403, '内置模板不可覆盖，请另存为新模板');
+      }
+      const list = readTemplates();
+      const now = Date.now();
+      const idx = reqId ? list.findIndex((t) => t.id === reqId) : -1;
+      const scenario = typeof body.scenario === 'string' ? body.scenario.trim() : (body.snapshot.scenario || 't2v');
+      let saved;
+      if (idx >= 0) {
+        saved = { ...list[idx], name, scenario, snapshot: body.snapshot, updatedAt: now };
+        list[idx] = saved;
+      } else {
+        const id = `tpl_${now.toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
+        saved = { id, name, scenario, snapshot: body.snapshot, createdAt: now, updatedAt: now };
+        list.unshift(saved);
+      }
+      list.sort((a, b) => (b.updatedAt || 0) - (a.updatedAt || 0));
+      cfg.atomicWriteFileSync(cfg.TEMPLATES_FILE, JSON.stringify(list, null, 2), 'utf8');
+      return sendJson(res, 200, { ok: true, template: saved, templates: allTemplates() });
+    }
+    const tplUseMatch = pathname.match(/^\/api\/templates\/([\w-]+)\/use$/);
+    if (tplUseMatch && method === 'POST') {
+      const id = tplUseMatch[1];
+      const exists = BUILTIN_TEMPLATES.some((t) => t.id === id) || readTemplates().some((t) => t.id === id);
+      if (!exists) return sendErr(res, 404, '模板不存在');
+      const usage = readUsageMap();
+      const prev = usage[id] || { count: 0, lastUsedAt: 0 };
+      usage[id] = { count: Number(prev.count || 0) + 1, lastUsedAt: Date.now() };
+      cfg.atomicWriteFileSync(usageFilePath(), JSON.stringify(usage, null, 2), 'utf8');
+      return sendJson(res, 200, { ok: true, templates: allTemplates() });
+    }
+    const tplMatch = pathname.match(/^\/api\/templates\/([\w-]+)$/);
+    if (tplMatch && method === 'DELETE') {
+      if (BUILTIN_TEMPLATES.some((t) => t.id === tplMatch[1])) {
+        return sendErr(res, 403, '内置模板不可删除');
+      }
+      const list = readTemplates();
+      const next = list.filter((t) => t.id !== tplMatch[1]);
+      if (next.length === list.length) return sendErr(res, 404, '模板不存在');
+      cfg.atomicWriteFileSync(cfg.TEMPLATES_FILE, JSON.stringify(next, null, 2), 'utf8');
+      return sendJson(res, 200, { ok: true, templates: allTemplates() });
+    }
+
+    // ── API: status & setup ────────────────────────
     if (pathname === '/api/status' && method === 'GET') {
       const st = await getStatus(u.searchParams.get('force') === '1');
       if (st && typeof st === 'object') st.resident = jobs.residentStatus();
       return sendJson(res, 200, st);
+    }
+    if (pathname === '/api/setup/check' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, check: await runSetupCheck() });
+    }
+    if (pathname === '/api/setup/install' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, install: installTask });
+    }
+    if (pathname === '/api/setup/install' && method === 'POST') {
+      const ct = String(req.headers['content-type'] || '');
+      if (!ct.includes('application/json')) {
+        return sendErr(res, 415, 'Content-Type 必须为 application/json');
+      }
+      if (installTask.state === 'downloading' || installTask.state === 'extracting') {
+        return sendErr(res, 409, '已有安装任务正在进行中');
+      }
+      const body = await readJson(req, 64 * 1024);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendErr(res, 400, '请求体必须是 JSON 对象');
+      }
+      const rawHome = typeof body.telaHome === 'string' ? body.telaHome.trim() : '';
+      if (rawHome.includes('\0')) return sendErr(res, 400, '无效的目录路径');
+      const targetHome = rawHome || cfg.TELA_HOME;
+      const cudaVariant = body.cudaVariant === 'cu128' ? 'cu128' : 'cu134';
+      runOneClickInstall(targetHome, cudaVariant);
+      return sendJson(res, 200, { ok: true, install: installTask });
+    }
+    if (pathname === '/api/setup/config' && method === 'POST') {
+      const ct = String(req.headers['content-type'] || '');
+      if (!ct.includes('application/json')) {
+        return sendErr(res, 415, 'Content-Type 必须为 application/json');
+      }
+      const body = await readJson(req, 64 * 1024);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendErr(res, 400, '配置必须是 JSON 对象');
+      }
+      for (const k of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir']) {
+        if (body[k] !== undefined && (typeof body[k] !== 'string' || body[k].includes('\0'))) {
+          return sendErr(res, 400, `无效的路径字段: ${k}`);
+        }
+      }
+      if (body.modelsDir && body.modelsDir.trim() && !fs.existsSync(body.modelsDir.trim())) {
+        return sendErr(res, 400, `指定的模型目录不存在：${body.modelsDir.trim()}`);
+      }
+      cfg.saveUserConfig(body);
+      capCache = null;
+      statusCache = { at: 0, data: null };
+      const st = await getStatus(true);
+      if (st && typeof st === 'object') st.resident = jobs.residentStatus();
+      return sendJson(res, 200, { ok: true, status: st, check: await runSetupCheck() });
     }
 
     // ── API: 常驻推理服务控制 ──────────────────────
@@ -602,7 +1564,7 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, resident: await jobs.refreshResidentHealth() });
     }
     if (pathname === '/api/resident/stop' && method === 'POST') {
-      return sendJson(res, 200, { ok: true, resident: jobs.stopResident() });
+      return sendJson(res, 200, { ok: true, resident: await jobs.stopResident() });
     }
     if (pathname === '/api/resident/free' && method === 'POST') {
       const result = await jobs.freeResident();
@@ -622,6 +1584,52 @@ const server = http.createServer(async (req, res) => {
     // ── API: outputs ───────────────────────────────
     if (pathname === '/api/outputs' && method === 'GET') {
       return sendJson(res, 200, { ok: true, files: listOutputs() });
+    }
+
+    // ── API: 单个成片媒体元数据 ─────────────────────
+    let metaM = pathname.match(/^\/api\/outputs\/([^/]+)\/meta$/);
+    if (metaM && method === 'GET') {
+      const fp = safeJoin(cfg.OUTPUT_DIR, metaM[1]);
+      if (!fp) return sendErr(res, 403, '禁止访问');
+      let st;
+      try {
+        st = fs.statSync(fp);
+        if (!st.isFile()) return sendErr(res, 404, '文件不存在');
+      } catch (_) {
+        return sendErr(res, 404, '文件不存在');
+      }
+      const meta = {
+        size: st.size,
+        mtime: st.mtimeMs,
+        ctime: st.birthtimeMs || st.ctimeMs || st.mtimeMs,
+      };
+      const probe = await execQuick('ffprobe', [
+        '-v', 'error',
+        '-select_streams', 'v:0',
+        '-show_entries', 'stream=width,height,r_frame_rate,avg_frame_rate,duration',
+        '-show_entries', 'format=duration',
+        '-of', 'json',
+        fp,
+      ], 3000);
+      if (probe.ok && probe.out) {
+        try {
+          const parsed = JSON.parse(probe.out);
+          const s = Array.isArray(parsed.streams) ? parsed.streams[0] : null;
+          if (s) {
+            if (Number(s.width) > 0) meta.width = Number(s.width);
+            if (Number(s.height) > 0) meta.height = Number(s.height);
+            const rateStr = (s.avg_frame_rate && s.avg_frame_rate !== '0/0') ? s.avg_frame_rate : s.r_frame_rate;
+            if (rateStr && rateStr !== '0/0') {
+              const parts = String(rateStr).split('/');
+              const fps = parts.length === 2 ? Number(parts[0]) / Number(parts[1]) : Number(rateStr);
+              if (Number.isFinite(fps) && fps > 0) meta.fps = Math.round(fps * 100) / 100;
+            }
+          }
+          const dur = Number((s && s.duration) || (parsed.format && parsed.format.duration));
+          if (Number.isFinite(dur) && dur > 0) meta.duration = dur;
+        } catch (_) {}
+      }
+      return sendJson(res, 200, { ok: true, meta });
     }
 
     // ── API: uploads list ──────────────────────────
@@ -653,7 +1661,7 @@ const server = http.createServer(async (req, res) => {
       }
       if (Array.isArray(form.shots) && form.shots.length > 0 && !form.shotsPath) {
         const sbName = sanitizeFilename((form.storyboardName || 'storyboard').replace(/\.json$/i, '') + '.json');
-        form.shotsPath = path.join(STORYBOARD_DIR, sbName).replace(/\\/g, '/');
+        form.shotsPath = path.join(getStoryboardDir(), sbName).replace(/\\/g, '/');
       }
       const capabilities = await detectCapabilities(false);
       const { args, pretty } = buildArgs(form, { capabilities });
@@ -731,14 +1739,14 @@ const server = http.createServer(async (req, res) => {
 
     // ── API: 多镜头故事板 ──────────────────────────
     if (pathname === '/api/storyboards' && method === 'GET') {
-      return sendJson(res, 200, { ok: true, storyboards: listStoryboards(), dir: STORYBOARD_DIR.replace(/\\/g, '/') });
+      return sendJson(res, 200, { ok: true, storyboards: listStoryboards(), dir: getStoryboardDir().replace(/\\/g, '/') });
     }
     if (pathname === '/api/storyboards' && method === 'POST') {
       const body = await readJson(req, 4 * 1024 * 1024);
       const shots = normalizeShotsPayload(body.shots || body);
       const rawName = String(body.name || `storyboard_${Date.now().toString(36)}`).replace(/\.json$/i, '');
       const safeName = sanitizeFilename(rawName) + '.json';
-      const dest = safeJoin(STORYBOARD_DIR, safeName);
+      const dest = safeJoin(getStoryboardDir(), safeName);
       if (!dest) return sendErr(res, 403, '非法文件名');
       cfg.atomicWriteFileSync(dest, JSON.stringify(shots, null, 2), 'utf8');
       return sendJson(res, 200, {
@@ -750,7 +1758,7 @@ const server = http.createServer(async (req, res) => {
     }
     let sbM = pathname.match(/^\/api\/storyboards\/(.+)$/);
     if (sbM && method === 'GET') {
-      const fp = safeJoin(STORYBOARD_DIR, sbM[1]);
+      const fp = safeJoin(getStoryboardDir(), sbM[1]);
       if (!fp) return sendErr(res, 403, '禁止访问');
       try {
         const shots = JSON.parse(fs.readFileSync(fp, 'utf8'));
@@ -760,7 +1768,7 @@ const server = http.createServer(async (req, res) => {
       }
     }
     if (sbM && method === 'DELETE') {
-      const fp = safeJoin(STORYBOARD_DIR, sbM[1]);
+      const fp = safeJoin(getStoryboardDir(), sbM[1]);
       if (!fp) return sendErr(res, 403, '禁止访问');
       try { fs.unlinkSync(fp); return sendJson(res, 200, { ok: true }); }
       catch (_) { return sendErr(res, 404, '故事板不存在'); }
@@ -819,7 +1827,7 @@ const server = http.createServer(async (req, res) => {
       if (Array.isArray(form.shots) && form.shots.length > 0 && !form.shotsPath) {
         const shots = normalizeShotsPayload(form.shots);
         const sbName = sanitizeFilename((form.storyboardName || `sb_${Date.now().toString(36)}`).replace(/\.json$/i, '')) + '.json';
-        const dest = safeJoin(STORYBOARD_DIR, sbName);
+        const dest = safeJoin(getStoryboardDir(), sbName);
         if (!dest) return sendErr(res, 403, '非法故事板文件名');
         cfg.atomicWriteFileSync(dest, JSON.stringify(shots, null, 2), 'utf8');
         form.shotsPath = dest.replace(/\\/g, '/');
@@ -837,6 +1845,94 @@ const server = http.createServer(async (req, res) => {
     // ── API: 任务列表 ──────────────────────────────
     if (pathname === '/api/jobs' && method === 'GET') {
       return sendJson(res, 200, { ok: true, jobs: jobs.list() });
+    }
+
+    // ── API: 工作流（节点画布）────────────────────────
+    // 节点类型定义是前后端共用的单一事实源，前端只渲染与交互
+    if (pathname === '/api/workflow/nodes' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, ...workflowModel.serializeDefs() });
+    }
+
+    if (pathname === '/api/workflow/compile' && method === 'POST') {
+      const body = await readJson(req, 8 * 1024 * 1024);
+      const graph = body.graph || body;
+      const compiled = workflowModel.compile(graph, { engineMode: body.engineMode, presets: presetMap() });
+      return sendJson(res, 200, {
+        ok: true,
+        stages: compiled.stages.map((s) => ({
+          nodeId: s.nodeId, type: s.type, label: s.label, args: s.args, cmd: s.cmd,
+        })),
+        errors: compiled.errors,
+        warnings: compiled.warnings,
+      });
+    }
+
+    if (pathname === '/api/workflow/run' && method === 'POST') {
+      const body = await readJson(req, 8 * 1024 * 1024);
+      const graph = body.graph || body;
+      const capabilities = await detectCapabilities(false);
+      try {
+        const job = jobs.createWorkflow(graph, {
+          engineMode: body.engineMode || 'resident',
+          capabilities,
+          presets: presetMap(),
+        });
+        return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
+      } catch (e) {
+        if (e.compiled) {
+          return sendJson(res, 400, {
+            ok: false,
+            error: e.message,
+            errors: e.compiled.errors,
+            warnings: e.compiled.warnings,
+          });
+        }
+        return sendErr(res, 400, e.message);
+      }
+    }
+
+    if (pathname === '/api/workflow/list' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, workflows: listWorkflows() });
+    }
+
+    if (pathname === '/api/workflow/save' && method === 'POST') {
+      const body = await readJson(req, 8 * 1024 * 1024);
+      const name = String(body.name || '').trim();
+      if (!name) return sendErr(res, 400, '工作流名称不能为空');
+      const safe = name.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80);
+      const dest = safeJoin(cfg.WORKFLOWS_DIR, `${safe}.json`);
+      if (!dest) return sendErr(res, 403, '非法工作流文件名');
+      const payload = {
+        version: 1,
+        name,
+        savedAt: Date.now(),
+        engineMode: body.engineMode || 'resident',
+        graph: body.graph || { nodes: [], edges: [] },
+      };
+      try {
+        cfg.atomicWriteFileSync(dest, JSON.stringify(payload, null, 2), 'utf8');
+      } catch (e) {
+        return sendErr(res, 500, `保存失败: ${e.message}`);
+      }
+      return sendJson(res, 200, { ok: true, name, path: dest });
+    }
+
+    if (pathname === '/api/workflow/load' && method === 'POST') {
+      const body = await readJson(req, 1024 * 1024);
+      const name = String(body.name || '').trim();
+      const safe = name.replace(/[\\/:*?"<>|]+/g, '_').slice(0, 80);
+      const src = safeJoin(cfg.WORKFLOWS_DIR, `${safe}.json`);
+      if (!src) return sendErr(res, 403, '非法工作流文件名');
+      let raw;
+      try { raw = fs.readFileSync(src, 'utf8'); } catch (e) { return sendErr(res, 404, '工作流不存在'); }
+      try {
+        const data = JSON.parse(raw);
+        return sendJson(res, 200, {
+          ok: true, name: data.name || name, engineMode: data.engineMode || 'resident', graph: data.graph || { nodes: [], edges: [] },
+        });
+      } catch (e) {
+        return sendErr(res, 500, '工作流文件解析失败');
+      }
     }
 
     // ── API: 单任务 ────────────────────────────────
@@ -946,4 +2042,7 @@ server.listen(cfg.PORT, cfg.HOST, () => {
   console.log('  按 Ctrl+C 停止');
 });
 
-process.on('SIGINT', () => { console.log('\n正在停止…'); process.exit(0); });
+process.on('SIGINT', () => {
+  console.log('\n正在停止 tela Web 控制台（node server.js）；若出现 Terminate batch job (Y/N)? 请按 Y 回车结束 start.bat');
+  process.exit(0);
+});

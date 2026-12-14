@@ -2,6 +2,8 @@
 const { spawn } = require('child_process');
 const { EventEmitter } = require('events');
 const fs = require('fs');
+const net = require('net');
+const os = require('os');
 const path = require('path');
 const cfg = require('./config');
 const { parseLine, looksFatal, stripAnsi, isHudNoise, extractHudText } = require('./logparse');
@@ -12,7 +14,9 @@ const {
   validateRefmod,
   buildQuantizeArgs,
   validateQuantize,
+  prettyArgs,
 } = require('./cmdbuilder');
+const workflowModel = require('./workflow');
 
 const http = require('http');
 const MAX_LOG_LINES = 4000;
@@ -20,10 +24,12 @@ const RESIDENT_PORT = 8765;
 const MAX_HTTP_REF_BYTES = 96 * 1024 * 1024;
 const HTTP_ALLOWED_OPTIONS = new Set([
   'sampler', 'shift', 'knots', 'prompt-neg',
-  'spark', 'spark-topk', 'spark-warmup',
+  'spark', 'spark-topk', 'spark-warmup', 'spark-reblock-reuse',
   'step-cache', 'step-cache-thresh', 'swiglu-quant',
   'window-frames', 'window-overlap', 'window-blend', 'window-rope',
   'ref-tokens', 'ref-cache', 'ref-vlm-drop', 'ref-mask', 'keyframe-until', 'pins',
+  'first-frame', 'last-frame', 'canvas', 'mask',
+  'controlnet', 'control', 'dial',
   'denoise', 'diff-diffusion', 'facefix', 'remake', 'crf', 'pix-fmt',
   'refmod', 'upscaler',
 ]);
@@ -166,27 +172,90 @@ class JobManager extends EventEmitter {
     return this.residentStatus();
   }
 
-  stopResident() {
+  async stopResident() {
     const r = this.resident;
-    if (r.proc) {
-      try { r.proc.kill(); } catch (e) { /* 忽略 */ }
-      r.proc = null;
-    }
+    const proc = r.proc;
+    r.proc = null;
     r.state = 'stopped';
     r.checkpoint = '';
     r.signature = '';
     r.error = null;
     r.health = null;
+    if (proc) {
+      await new Promise((resolve) => {
+        let done = false;
+        const finish = () => {
+          if (done) return;
+          done = true;
+          clearTimeout(timer);
+          resolve();
+        };
+        if (proc.exitCode !== null || proc.signalCode !== null) return finish();
+        proc.once('exit', finish);
+        proc.once('close', finish);
+        const timer = setTimeout(finish, 3000);
+        try { proc.kill(); } catch (_) { finish(); }
+      });
+    }
     this.emit('resident:update', this.residentStatus());
     return this.residentStatus();
+  }
+
+  _waitPortFree(port, timeoutMs = 3000) {
+    const deadline = Date.now() + timeoutMs;
+    const tryBind = () => new Promise((resolve) => {
+      const srv = net.createServer();
+      srv.unref();
+      srv.once('error', () => resolve(false));
+      srv.listen(port, '127.0.0.1', () => {
+        srv.close(() => resolve(true));
+      });
+    });
+    return (async () => {
+      while (Date.now() < deadline) {
+        if (await tryBind()) return true;
+        await new Promise((res) => setTimeout(res, 80));
+      }
+      return tryBind();
+    })();
+  }
+
+  _findMissingDefaultPresetCheckpoint() {
+    const presetPath = path.join(cfg.TELA_HOME, 'presets', 'default.txt');
+    let raw = '';
+    try { raw = fs.readFileSync(presetPath, 'utf8'); } catch (_) { return null; }
+    let ckpt = '';
+    for (const line of raw.split(/\r?\n/)) {
+      const clean = line.replace(/#.*$/, '').trim();
+      const m = clean.match(/^checkpoint\s*=\s*(.+)$/i);
+      if (m) { ckpt = m[1].trim(); break; }
+    }
+    if (!ckpt) return null;
+    if (path.isAbsolute(ckpt)) return fs.existsSync(ckpt) ? null : ckpt;
+    const roots = [
+      cfg.TELA_MODELS_ENV,
+      path.join(cfg.TELA_HOME, 'models'),
+      path.join(os.homedir(), '.tela', 'models'),
+      path.join(os.homedir(), 'ComfyUI', 'models'),
+    ].filter(Boolean);
+    for (const root of roots) {
+      for (const sub of ['diffusion_models', 'checkpoints', '']) {
+        const candidate = sub ? path.join(root, sub, ckpt) : path.join(root, ckpt);
+        if (fs.existsSync(candidate)) return null;
+      }
+    }
+    return ckpt;
   }
 
   async ensureResident(opts) {
     const r = this.resident;
     const cfgOpts = typeof opts === 'string' ? { checkpoint: opts } : (opts || {});
     const ck = cfgOpts.checkpoint || '';
+    const preset = cfgOpts.preset || '';
     const te = cfgOpts.textEncoder || '';
     const vb = cfgOpts.vramBudget || '';
+    const ramBudget = cfgOpts.ramBudget || '';
+    const spillDir = cfgOpts.spillDir || '';
     const pc = cfgOpts.preloadCodecs || '';
     const cudaGraph = cfgOpts.cudaGraph || '';
     const qkvChunk = cfgOpts.qkvChunk || '';
@@ -195,7 +264,7 @@ class JobManager extends EventEmitter {
     const imageVae = cfgOpts.imageVae || '';
     const quantArgs = Array.isArray(cfgOpts.quantArgs) ? cfgOpts.quantArgs : [];
     const loraArgs = Array.isArray(cfgOpts.loraArgs) ? cfgOpts.loraArgs : [];
-    const sig = JSON.stringify({ ck, te, vb, pc, cudaGraph, qkvChunk, dwdAdapter, platoKey, imageVae, quantArgs, loraArgs });
+    const sig = JSON.stringify({ ck, preset, te, vb, ramBudget, spillDir, pc, cudaGraph, qkvChunk, dwdAdapter, platoKey, imageVae, quantArgs, loraArgs });
 
     if (r.state === 'ready' && r.proc && r.signature === sig) {
       try {
@@ -206,7 +275,19 @@ class JobManager extends EventEmitter {
         }
       } catch (_) { /* 重新拉起 */ }
     }
-    if (r.proc) this.stopResident();
+    if (!ck && !preset) {
+      const missingCkpt = this._findMissingDefaultPresetCheckpoint();
+      if (missingCkpt) {
+        const msg = `默认预设权重缺失（${missingCkpt}），请先在左侧选择主模型`;
+        r.state = 'error';
+        r.error = msg;
+        this.emit('resident:update', this.residentStatus());
+        throw new Error(msg);
+      }
+    }
+
+    if (r.proc) await this.stopResident();
+    await this._waitPortFree(r.port);
 
     r.state = 'starting';
     r.checkpoint = ck;
@@ -217,8 +298,11 @@ class JobManager extends EventEmitter {
 
     const args = ['serve', '--listen', `127.0.0.1:${r.port}`];
     if (ck) args.push('--checkpoint', ck);
+    if (preset) args.push('--preset', preset);
     if (te) args.push('--text-encoder', te);
     if (vb) args.push('--vram-budget', vb);
+    if (ramBudget) args.push('--ram-budget', ramBudget);
+    if (spillDir) args.push('--spill-dir', spillDir);
     if (pc) args.push('--preload-codecs', pc);
     if (cudaGraph && cudaGraph !== 'off') args.push('--cuda-graph', cudaGraph);
     if (qkvChunk && qkvChunk !== 'auto') args.push('--qkv-chunk', qkvChunk);
@@ -371,6 +455,10 @@ class JobManager extends EventEmitter {
     } else if (kind === 'quantize') {
       built = buildQuantizeArgs(form);
       v = validateQuantize(form);
+    } else if (opts && Array.isArray(opts.args)) {
+      // 工作流阶段：命令已由 workflow.js 编译好，这里不再走场景式构建
+      built = { args: opts.args, pretty: prettyArgs(opts.args) };
+      v = { errors: [], warnings: [] };
     } else {
       // 相对的输出文件名一律落到输出目录：tela 的 cwd 是 TELA_HOME，
       // 直接传裸文件名会写进 tela 安装根目录，成片库就扫不到了
@@ -405,12 +493,99 @@ class JobManager extends EventEmitter {
       _subs: new Set(),
     };
 
+    if (opts && typeof opts.onFinish === 'function') job._onFinish = opts.onFinish;
+    if (opts && typeof opts.onLog === 'function') job._onLog = opts.onLog;
+
     this.jobs.set(id, job);
     this.queue.push(id);
     this._persist();
     this.emit('job:created', job);
     this._pump();
     return job;
+  }
+
+  /**
+   * 创建工作流任务：把一张图编译成若干阶段，排队串行执行。
+   * 每个阶段作为普通 render 任务进入队列执行，因此日志、预览、取消、
+   * 任务历史全部复用现有机制。
+   */
+  createWorkflow(graph, opts = {}) {
+    const compiled = workflowModel.compile(graph, {
+      engineMode: opts.engineMode,
+      presets: opts.presets,
+    });
+    if (compiled.errors.length) {
+      const e = new Error('工作流校验未通过');
+      e.compiled = compiled;
+      throw e;
+    }
+    const id = 'job_' + Date.now().toString(36) + '_' + (++this.seq);
+    const job = {
+      id,
+      kind: 'workflow',
+      createdAt: Date.now(),
+      scenario: 'workflow',
+      form: { engineMode: opts.engineMode || 'resident' },
+      args: [],
+      cmd: compiled.stages.map((s) => s.cmd).join(' && '),
+      status: 'queued',
+      progress: 0,
+      phase: 'queued',
+      state: {
+        stages: compiled.stages.map((s) => ({ nodeId: s.nodeId, label: s.label, status: 'pending', nodeMap: s.nodeMap || null })),
+      },
+      logs: [],
+      warnings: compiled.warnings,
+      errors: [],
+      exitCode: null,
+      startedAt: null,
+      finishedAt: null,
+      outputPath: null,
+      outputUrl: null,
+      stages: compiled.stages,
+      stageJobIds: [],
+      capabilities: opts.capabilities || null,
+      _proc: null,
+      _subs: new Set(),
+    };
+    this.jobs.set(id, job);
+    this.queue.push(id);
+    this._persist();
+    this.emit('job:created', job);
+    this._pump();
+    return job;
+  }
+
+  /** 等待某个任务结束，返回是否成功 */
+  _awaitJob(id) {
+    return new Promise((resolve) => {
+      const settle = (ok) => {
+        if (unsub) unsub();
+        resolve(ok);
+      };
+      const unsub = this.subscribe(id, (event, payload) => {
+        if (event === 'job:update' && ['done', 'failed', 'cancelled'].includes(payload.status)) {
+          settle(payload.status === 'done');
+        }
+      });
+      // 兜底：任务可能在订阅建立前就已结束
+      const j = this.get(id);
+      if (j && ['done', 'failed', 'cancelled'].includes(j.status)) {
+        settle(j.status === 'done');
+      }
+    });
+  }
+
+  _markStage(job, index, status) {
+    const st = job.state?.stages?.[index];
+    if (!st) return;
+    st.status = status;
+    this._broadcast(job, 'job:state', {
+      id: job.id,
+      state: job.state,
+      progress: job.progress,
+      phase: job.phase,
+    });
   }
 
   get(id) { return this.jobs.get(id); }
@@ -466,6 +641,14 @@ class JobManager extends EventEmitter {
     }
     if (job.status === 'running') {
       job._cancelRequested = true;
+      if (job.kind === 'workflow') {
+        // 工作流自身不持有进程，需要中止当前正在跑的阶段任务
+        if (job._activeChildId) {
+          try { this.cancel(job._activeChildId); } catch (_) { /* 阶段可能已结束 */ }
+        }
+        this._log(job, '已请求中止工作流', 'warn');
+        return true;
+      }
       if (job._proc) {
         try { job._proc.kill(); } catch (e) { /* 已退出 */ }
         return true;
@@ -506,6 +689,11 @@ class JobManager extends EventEmitter {
     if (msg) this._log(job, msg, 'warn');
     this._broadcast(job, 'job:update', this.summary(job));
     this._persist();
+    if (typeof job._onFinish === 'function') {
+      const cb = job._onFinish;
+      job._onFinish = null;
+      try { cb(false, job); } catch (_) { /* 回调异常不影响任务 */ }
+    }
   }
 
   /** 删除已结束任务的记录（可选一并删除输出目录内的成片文件） */
@@ -562,6 +750,10 @@ class JobManager extends EventEmitter {
     if (job.logs.length >= MAX_LOG_LINES) job.logs.shift();
     const entry = { t: Date.now(), text, level: level || 'info' };
     job.logs.push(entry);
+    // 工作流父任务用这个钩子镜像子阶段日志（挂在 job 上，避免订阅竞态漏掉首条）
+    if (typeof job._onLog === 'function') {
+      try { job._onLog(entry); } catch (_) { /* 回调异常不影响任务 */ }
+    }
     this._broadcast(job, 'job:log', { id: job.id, entry });
   }
 
@@ -583,6 +775,10 @@ class JobManager extends EventEmitter {
     this._broadcast(job, 'job:update', this.summary(job));
 
     const kind = job.kind || 'render';
+    if (kind === 'workflow') {
+      this._runWorkflow(job);
+      return;
+    }
     if (kind === 'render' && job.form && job.form.engineMode === 'resident') {
       this._runResident(job);
       return;
@@ -595,6 +791,9 @@ class JobManager extends EventEmitter {
     if (cfg.TELA_MODELS_ENV) env.COMFYUI_MODELS = cfg.TELA_MODELS_ENV;
     if (cfg.OUTPUT_DIR) env.TELA_OUTPUT_DIR = cfg.OUTPUT_DIR;
     if (!env.TELA_PREVIEW_PROTO) env.TELA_PREVIEW_PROTO = 'kitty';
+    if (job.form && (job.form.overwrite === true || job.form.overwrite === 'true' || job.form.overwrite === 'on')) {
+      env.TELA_OVERWRITE = '1';
+    }
 
     let proc;
     try {
@@ -780,6 +979,9 @@ class JobManager extends EventEmitter {
   _extractStartupEngineArgs(args) {
     const quantArgs = [];
     const loraArgs = [];
+    let preset = '';
+    let ramBudget = '';
+    let spillDir = '';
     let dwdAdapter = '';
     let platoKey = '';
     let imageVae = '';
@@ -788,13 +990,16 @@ class JobManager extends EventEmitter {
     for (let i = 0; i < args.length; i++) {
       if (args[i] === '--quant' && args[i + 1]) quantArgs.push(args[++i]);
       else if (args[i] === '--lora' && args[i + 1]) loraArgs.push(args[++i]);
+      else if (args[i] === '--preset' && args[i + 1]) preset = args[++i];
+      else if (args[i] === '--ram-budget' && args[i + 1]) ramBudget = args[++i];
+      else if (args[i] === '--spill-dir' && args[i + 1]) spillDir = args[++i];
       else if (args[i] === '--dwd-adapter' && args[i + 1]) dwdAdapter = args[++i];
       else if (args[i] === '--plato-key' && args[i + 1]) platoKey = args[++i];
       else if (args[i] === '--image-vae' && args[i + 1]) imageVae = args[++i];
       else if (args[i] === '--cuda-graph' && args[i + 1]) cudaGraph = args[++i];
       else if (args[i] === '--qkv-chunk' && args[i + 1]) qkvChunk = args[++i];
     }
-    return { quantArgs, loraArgs, dwdAdapter, platoKey, imageVae, cudaGraph, qkvChunk };
+    return { quantArgs, loraArgs, preset, ramBudget, spillDir, dwdAdapter, platoKey, imageVae, cudaGraph, qkvChunk };
   }
 
   _buildResidentOptions(args) {
@@ -822,7 +1027,13 @@ class JobManager extends EventEmitter {
 
   _resolveOutputFile(job, defaultExt) {
     const f = job.form || {};
-    if (f.outputPath) return f.outputPath;
+    if (f.outputPath) {
+      // 相对文件名一律落到输出目录（与 CLI 进程路径保持一致）：
+      // tela 的 cwd 是 TELA_HOME，直接传裸文件名会写到进程工作目录，成片库扫不到
+      return path.isAbsolute(f.outputPath)
+        ? f.outputPath
+        : path.join(cfg.OUTPUT_DIR, f.outputPath);
+    }
     const ts = new Date();
     const p = (n) => String(n).padStart(2, '0');
     const stamp = `${ts.getFullYear()}${p(ts.getMonth() + 1)}${p(ts.getDate())}_${p(ts.getHours())}${p(ts.getMinutes())}${p(ts.getSeconds())}`;
@@ -872,7 +1083,10 @@ class JobManager extends EventEmitter {
             ['output_format', outputFormat],
           ];
           if (f.size) fields.push(['size', f.size]);
-          for (const opt of options) fields.push(['options[]', opt]);
+          // 静帧 edits 已通过 multipart 上传 canvas/mask 文件，避免在 options[] 重复下发
+          for (const opt of options) {
+            if (!opt.startsWith('canvas=') && !opt.startsWith('mask=')) fields.push(['options[]', opt]);
+          }
 
           const files = [];
           const sources = f.canvas ? [f.canvas, ...imageRefs.map((r) => r.path)] : imageRefs.map((r) => r.path);
@@ -1059,6 +1273,83 @@ class JobManager extends EventEmitter {
     }
   }
 
+  /**
+   * 工作流执行：逐阶段串行。
+   * 每个阶段作为普通 render 任务进入队列执行（复用日志解析、预览、落盘），
+   * 父任务让出队列槽位并在阶段间镜像子任务日志与进度。
+   */
+  async _runWorkflow(job) {
+    const stages = job.stages || [];
+    job.phase = 'workflow';
+    this._broadcast(job, 'job:update', this.summary(job));
+    try {
+      for (let i = 0; i < stages.length; i++) {
+        if (job._cancelRequested) { this._finishCancelled(job, '任务已取消'); return; }
+        const st = stages[i];
+        this._log(job, `━━━ [${i + 1}/${stages.length}] ${st.label} ━━━`, 'cmd');
+        this._markStage(job, i, 'running');
+
+        // 让出队列槽位：阶段任务要真正进入队列才能执行
+        if (this.running === job.id) this.running = null;
+
+        let child;
+        const stageForm = { ...(st.form || {}), engineMode: job.form?.engineMode || 'resident' };
+        const finished = new Promise((resolve) => {
+          child = this.create(stageForm, {
+            capabilities: job.capabilities,
+            args: st.args,
+            onFinish: (_ok, cj) => resolve(cj),
+            // 镜像子任务日志：走 job 钩子而不是订阅，避免漏掉子任务的第一条日志
+            onLog: (entry) => {
+              this._log(job, `  ${entry.text || ''}`, entry.level === 'cmd' ? 'info' : entry.level);
+            },
+          });
+          child.parentId = job.id;
+          child.stageIndex = i;
+        });
+        job.stageJobIds.push(child.id);
+        job._activeChildId = child.id;
+
+        // 进度同步
+        const unsub = this.subscribe(child.id, (event, payload) => {
+          if (event === 'job:state') {
+            const p = Math.round(((i + (payload.progress || 0) / 100) / stages.length) * 100);
+            if (p > job.progress) job.progress = p;
+            job.phase = payload.phase || 'running';
+          } else if (event === 'job:update') {
+            const prevStages = job.state?.stages;
+            job.state = { ...(payload.state || job.state), stages: prevStages };
+            if (payload.outputPath) { job.outputPath = payload.outputPath; job.outputUrl = payload.outputUrl; }
+          }
+        });
+
+        const cj = await finished;
+        unsub();
+        job._activeChildId = null;
+
+        const ok = cj && cj.status === 'done';
+        this._markStage(job, i, ok ? 'done' : 'failed');
+        if (!ok) {
+          this._log(job, `✗ 第 ${i + 1}/${stages.length} 阶段失败，工作流中止`, 'error');
+          this._finish(job, 1, `第 ${i + 1} 阶段失败`);
+          return;
+        }
+        this._log(job, `✓ 第 ${i + 1}/${stages.length} 阶段完成`, 'ok');
+        if (cj.outputPath) { job.outputPath = cj.outputPath; job.outputUrl = cj.outputUrl; }
+        job.progress = Math.round(((i + 1) / stages.length) * 100);
+      }
+      this._finish(job, 0, '');
+    } catch (e) {
+      this._finish(job, 1, `工作流执行失败: ${e.message}`);
+    } finally {
+      job._activeChildId = null;
+      if (this.running === job.id) {
+        this.running = null;
+        this._pump();
+      }
+    }
+  }
+
   _applyPatch(job, patch) {
     const st = job.state;
     for (const [k, v] of Object.entries(patch)) {
@@ -1128,6 +1419,11 @@ class JobManager extends EventEmitter {
     }
     this._broadcast(job, 'job:update', this.summary(job));
     this._persist();
+    if (typeof job._onFinish === 'function') {
+      const cb = job._onFinish;
+      job._onFinish = null;
+      try { cb(code === 0, job); } catch (_) { /* 回调异常不影响任务 */ }
+    }
   }
 
   /** 把本机输出路径转成前端可访问的 URL */

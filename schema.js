@@ -89,7 +89,7 @@ const PARAMS = {
 
   // ── 基础参数 ───────────────────────────────────────
   input: {
-    flag: '-i', type: 'text', group: 'basic',
+    flag: '-i', type: 'file', group: 'basic', accept: 'image,video',
     label: '输入文件',
     help: '仅超分场景需要：待放大的视频或图片路径。留空表示不传 -i',
     placeholder: 'K:/tela/output/xxx.mp4',
@@ -109,7 +109,7 @@ const PARAMS = {
   },
   seed: {
     flag: '--seed', type: 'number', group: 'basic', default: 0, min: -1,
-    label: '随机种子', help: '固定值可复现结果；-1 表示每次随机',
+    label: '种子', help: '默认每次随机；可切换为固定或每次递增 (+1)',
   },
   audio: {
     flag: '--audio', type: 'select', group: 'basic', default: 'generate',
@@ -188,16 +188,16 @@ const PARAMS = {
     help: '仅当本地 tela --help 支持 --controlnet 时可用',
   },
   controlVideo: {
-    flag: '--control-video', type: 'file', group: 'model', accept: 'image,video',
+    flag: '--control', type: 'file', group: 'model', accept: 'image,video',
     requiresCapability: 'controlnet',
-    label: 'ControlNet 控制视频/图',
+    label: 'ControlNet 控制图/视频 (--control)',
     showIf: { key: 'controlnet', notEmpty: true },
   },
-  controlMask: {
-    flag: '--control-mask', type: 'file', group: 'model', accept: 'image,video',
-    requiresCapability: 'controlnet',
-    label: 'ControlNet 控制蒙版',
-    showIf: { key: 'controlnet', notEmpty: true },
+  dial: {
+    flag: '--dial', type: 'text', group: 'model',
+    label: 'Steering 向量 (--dial)',
+    placeholder: 'none | <name|path>[:strength[:hold]]',
+    help: '0.5.20 新增；裸名会从 dials/ 或 loras/dials/ 查找，:hold 可正交化其他 dial',
   },
 
   // ── 采样与调度 ─────────────────────────────────────
@@ -265,6 +265,16 @@ const PARAMS = {
   sparkWarmup: {
     flag: '--spark-warmup', type: 'number', group: 'perf', min: 0, max: 1, step: 0.01,
     label: 'Spark warmup', help: '前若干比例的步数使用 dense，如 0.12',
+    showIf: { key: 'spark', is: true },
+  },
+  sparkReblockReuse: {
+    flag: '--spark-reblock-reuse', type: 'select', group: 'perf', default: '',
+    label: 'Spark 重分块复用',
+    options: [
+      { value: '', label: '默认' },
+      { value: 'on', label: 'on' },
+      { value: 'off', label: 'off' },
+    ],
     showIf: { key: 'spark', is: true },
   },
   stepCache: {
@@ -608,6 +618,11 @@ const PARAMS = {
     label: '文件名模板',
     help: '省略 -o 时生效。支持 %date:yyyy-MM-dd% %time:HHmmss% %counter% %prompt% %seed% %model% %w% %h% %frames% 等占位符',
     placeholder: '%date:yyyy-MM-dd%_%counter%_%prompt%_s%seed%',
+  },
+  overwrite: {
+    flag: '', type: 'toggle', group: 'output', default: false,
+    label: '覆盖同名文件 (TELA_OVERWRITE=1)',
+    help: 'tela 默认不覆盖已存在的输出文件；开启后重跑同名 -o 将直接覆盖',
   },
 
   // ── 附加 ──────────────────────────────────────────

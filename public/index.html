@@ -3,7 +3,7 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>tela 控制台</title>
+<title>TelaUi 控制台</title>
 <link rel="stylesheet" href="/style.css">
 </head>
 <body>
@@ -14,7 +14,7 @@
     <div class="brand">
       <span class="logo" aria-hidden="true"></span>
       <div>
-        <h1>tela 控制台</h1>
+        <h1>TelaUi 控制台</h1>
         <p class="sub" id="buildInfo">加载中…</p>
       </div>
     </div>
@@ -23,6 +23,24 @@
       <div class="chip" id="chipVram"><span class="k">显存</span><span class="v">—</span></div>
       <div class="chip" id="chipRam"><span class="k">内存</span><span class="v">—</span></div>
       <button type="button" class="chip chip-btn" id="chipQueue" title="点击管理任务队列"><span class="k">队列</span><span class="v">0</span></button>
+      <div class="res-pop-wrap" id="residentWrap">
+        <button type="button" class="chip chip-btn" id="chipResident" title="查看或管理常驻推理服务"><span class="dot"></span><span class="k">常驻</span><span class="v">未启动</span></button>
+        <div class="res-popover hidden" id="residentPopover" role="dialog" aria-label="常驻服务状态">
+          <div class="res-pop-head">
+            <strong>常驻推理服务</strong>
+            <span class="res-pop-badge" id="resPopState">未启动</span>
+          </div>
+          <div class="res-pop-meta" id="resPopMeta"></div>
+          <div class="res-pop-err hidden" id="resPopErr"></div>
+          <div class="res-pop-actions">
+            <button type="button" class="btn sm" id="btnPopStartResident">启动常驻</button>
+            <button type="button" class="btn sm" id="btnPopFreeResident" disabled>释放显存</button>
+            <button type="button" class="btn sm danger" id="btnPopStopResident" disabled>停止进程</button>
+          </div>
+        </div>
+      </div>
+      <button type="button" class="chip chip-btn" id="btnQuickReleaseVram" title="停止后台残留的常驻进程以释放显存与内存">释放显存</button>
+      <button type="button" class="btn ghost sm" id="btnOpenSetup" title="查看环境状态与路径设置">设置</button>
       <button class="btn ghost sm" id="btnRefresh" title="刷新系统状态">刷新</button>
     </div>
   </header>
@@ -258,9 +276,11 @@
         <button class="btn ghost sm" data-close aria-label="关闭">关闭</button>
       </div>
       <div class="modal-body center" id="previewBody"></div>
+      <div class="preview-meta" id="previewMeta"></div>
       <div class="modal-f">
         <button class="btn danger" id="previewDelete">删除文件</button>
         <a class="btn ghost" id="previewDownload" download>下载</a>
+        <button class="btn ghost" id="previewReuseParams">复用参数</button>
         <button class="btn ghost" id="previewReuse">设为超分输入</button>
       </div>
     </div>
@@ -305,9 +325,24 @@
   <div class="drop-overlay hidden" id="globalDrop">
     <div class="drop-overlay-box">松开鼠标上传并加入参考素材</div>
   </div>
+
+  <!-- 右侧固定竖排工具栏 + 挤压式滑出抽屉 -->
+  <nav class="right-rail" id="rightRail" aria-label="快捷工具栏"></nav>
+  <aside class="right-drawer" id="rightDrawer" aria-label="快捷抽屉" aria-hidden="true">
+    <div class="drawer-backdrop" id="drawerBackdrop"></div>
+    <div class="drawer-panel">
+      <div class="drawer-head">
+        <h3 id="drawerTitle">用户模板</h3>
+        <button type="button" class="btn ghost sm" id="btnCloseDrawer" aria-label="收起">收起</button>
+      </div>
+      <div class="drawer-body" id="drawerBody"></div>
+    </div>
+  </aside>
+
   <div class="toast-wrap" id="toasts" aria-live="polite"></div>
 </div>
 <script src="/app.js"></script>
 <script src="/studio-tools.js"></script>
+<script src="/setup.js"></script>
 </body>
 </html>

@@ -204,7 +204,14 @@ function validate(form, opts) {
   }
 
   // dwd-adapter 约束
+  const preQuantizedCk = /int4|nvfp4/.test(String(f.checkpoint || '').toLowerCase());
   if (!isEmpty(f.dwdAdapter)) {
+    if (preQuantizedCk) {
+      errors.push({
+        field: 'dwdAdapter',
+        msg: 'pi-H3 / DWD 适配器包含 DiT 权重覆写，必须搭配 INT8 / BF16 基座使用，不支持 INT4 / NVFP4 预量化权重',
+      });
+    }
     if (!Number.isNaN(num(f.cfg)) && num(f.cfg) > 1.0) {
       errors.push({ field: 'dwdAdapter', msg: 'pi-H3 DWD 直接解码蒸馏后的终步隐状态，要求 cfg = 1.0' });
     }
@@ -245,6 +252,25 @@ function validate(form, opts) {
     }
     if (f.refCache && f.refCache !== 'off') {
       warnings.push({ field: 'refCache', msg: '窗口化渲染会自动禁用参考缓存' });
+    }
+  }
+
+  // GAP-A：短阶梯配步缓存提示
+  if (f.stepCache && f.stepCache !== 'off') {
+    let estSteps = null;
+    if (!isEmpty(f.steps) && !Number.isNaN(num(f.steps))) {
+      estSteps = num(f.steps);
+    } else if (!isEmpty(f.knots)) {
+      const pts = String(f.knots).split(',').map((s) => s.trim()).filter(Boolean);
+      if (pts.length >= 2) estSteps = pts.length - 1;
+    } else if (/default|anyflow2|viggle-remake/i.test(String(f.preset || ''))) {
+      estSteps = 6;
+    }
+    if (estSteps !== null && estSteps <= 8) {
+      warnings.push({
+        field: 'stepCache',
+        msg: `TeaCache 标定区间为 25 步 Euler，当前仅约 ${estSteps} 步，跳步空间有限`,
+      });
     }
   }
 
@@ -289,6 +315,13 @@ function validate(form, opts) {
   const loras = Array.isArray(f.loras) ? f.loras : [];
   for (const l of loras) {
     if (!l || isEmpty(l.file)) continue;
+    if (preQuantized && /pi[-_]?h3|dwd_adapter/i.test(String(l.file))) {
+      errors.push({
+        field: 'loras',
+        msg: `「${l.file}」包含 DiT 权重覆写（pi-H3），必须以 :fold 加载在 INT8 / BF16 基座上，不支持 INT4 / NVFP4 预量化权重`,
+      });
+      continue;
+    }
     if (l.mode === 'fold' && preQuantized) {
       errors.push({
         field: 'loras',
@@ -355,7 +388,7 @@ function validate(form, opts) {
       errors.push({ field: 'controlnet', msg: '当前本地 tela 版本未探测到 --controlnet 支持' });
     }
     if (isEmpty(f.controlVideo)) {
-      errors.push({ field: 'controlVideo', msg: '--controlnet 需要配套指定 --control-video' });
+      errors.push({ field: 'controlVideo', msg: '--controlnet 需要配套指定 --control' });
     }
     if (BOOL_TRUE(f.remake)) {
       errors.push({ field: 'controlnet', msg: '--controlnet 不能与 --remake 同用' });
@@ -365,6 +398,9 @@ function validate(form, opts) {
     }
     if (f.scenario === 'upscale') {
       errors.push({ field: 'controlnet', msg: '--controlnet 不能用于纯超分模式' });
+    }
+    if (f.stepCache && f.stepCache !== 'off') {
+      errors.push({ field: 'stepCache', msg: '--controlnet 不能与 --step-cache 同用（上游会 upfront 拒绝）' });
     }
   }
 
@@ -416,8 +452,10 @@ function buildArgs(form, opts) {
   const push = (flag, value) => { args.push(flag, String(value)); };
   const pushRepeat = (flag, values) => { for (const v of values) args.push(flag, String(v)); };
 
+  const isUpscaleOnly = f.scenario === 'upscale';
+
   // ── 参考素材 → --ref ─────────────────────────────
-  if (Array.isArray(f.refs)) {
+  if (!isUpscaleOnly && Array.isArray(f.refs)) {
     for (const r of f.refs) {
       if (!r || isEmpty(r.path)) continue;
       let spec = String(r.path);
@@ -428,13 +466,13 @@ function buildArgs(form, opts) {
   }
 
   // ── RefMod → --refmod ───────────────────────────
-  if (Array.isArray(f.refmods)) {
+  if (!isUpscaleOnly && Array.isArray(f.refmods)) {
     const specs = f.refmods.filter((m) => m && !isEmpty(m.name)).map(refmodSpec);
     pushRepeat('--refmod', specs);
   }
 
   // ── 多镜头故事板 → --shots ──────────────────────
-  const hasShotsPath = !isEmpty(f.shotsPath);
+  const hasShotsPath = !isUpscaleOnly && !isEmpty(f.shotsPath);
   if (hasShotsPath) {
     const sp = String(f.shotsPath).trim();
     args.push('--shots', sp.startsWith('@') ? sp : `@${sp}`);
@@ -446,21 +484,25 @@ function buildArgs(form, opts) {
   }
 
   // ── 关键帧 / pins ────────────────────────────────
-  if (!isEmpty(f.firstFrame)) args.push('--first-frame', String(f.firstFrame));
-  if (!isEmpty(f.lastFrame)) args.push('--last-frame', String(f.lastFrame));
-  if (!isEmpty(f.pins)) args.push('--pins', String(f.pins));
-  if (!isEmpty(f.keyframeUntil)) args.push('--keyframe-until', String(f.keyframeUntil));
-  if (BOOL_TRUE(f.remake)) args.push('--remake', 'on');
+  if (!isUpscaleOnly) {
+    if (!isEmpty(f.firstFrame)) args.push('--first-frame', String(f.firstFrame));
+    if (!isEmpty(f.lastFrame)) args.push('--last-frame', String(f.lastFrame));
+    if (!isEmpty(f.pins)) args.push('--pins', String(f.pins));
+    if (!isEmpty(f.keyframeUntil)) args.push('--keyframe-until', String(f.keyframeUntil));
+    if (BOOL_TRUE(f.remake)) args.push('--remake', 'on');
+  }
 
   // ── 音频 ─────────────────────────────────────────
-  const audioWin = !isEmpty(f.audioWindow) ? String(f.audioWindow).trim() : '';
-  if (f.audio === 'custom' && !isEmpty(f.audioPath)) {
-    const ap = String(f.audioPath).trim();
-    args.push('--audio', audioWin ? `${ap}:${audioWin}` : ap);
-  } else if (f.audio === 'forced') {
-    args.push('--audio', audioWin ? `forced:${audioWin}` : 'forced');
-  } else if (!isEmpty(f.audio) && f.audio !== 'custom') {
-    args.push('--audio', String(f.audio));
+  if (!isUpscaleOnly) {
+    const audioWin = !isEmpty(f.audioWindow) ? String(f.audioWindow).trim() : '';
+    if (f.audio === 'custom' && !isEmpty(f.audioPath)) {
+      const ap = String(f.audioPath).trim();
+      args.push('--audio', audioWin ? `${ap}:${audioWin}` : ap);
+    } else if (f.audio === 'forced') {
+      args.push('--audio', audioWin ? `forced:${audioWin}` : 'forced');
+    } else if (!isEmpty(f.audio) && f.audio !== 'custom') {
+      args.push('--audio', String(f.audio));
+    }
   }
 
   // ── 场景化参数 ───────────────────────────────────
@@ -473,12 +515,13 @@ function buildArgs(form, opts) {
     'upscaler', 'upscalerPath', 'upscalerScale', 'upscalerVae', 'upscalerQuant',
     'upscalerDetail', 'upscalerInterval', 'upscalerColorFix', 'upscalerBatch',
     'upscalerOverlap', 'upscalerTile', 'upscalerTileOverlap', 'upscalerNoise', 'upscalerSeed',
-    'controlnet', 'controlVideo', 'controlMask',
-    'quant', 'outputPath', 'outputExt', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
+    'controlnet', 'controlVideo',
+    'quant', 'outputPath', 'outputExt', 'overwrite', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
   ]);
 
   for (const [key, def] of Object.entries(PARAMS)) {
     if (HANDLED.has(key)) continue;
+    if (isUpscaleOnly && !['seed', 'vramBudget', 'device', 'ramBudget', 'gpuLimit'].includes(key)) continue;
     if (key === 'prompt' && hasShotsPath) continue;
     if (def.requiresCapability && !caps[def.requiresCapability]) continue;
     if (!def.flag || def.flag.startsWith(':') || def.type === 'loras' || def.type === 'refs' || def.type === 'refmods') continue;
@@ -517,8 +560,9 @@ function buildArgs(form, opts) {
     push(def.flag, String(raw));
   }
 
-  // 采样方案为自动时，挂载 Pika LoRA 自动补全官方 6 步 sigma 表
+  // ── 采样方案为自动时，挂载 Pika LoRA 自动补全官方 6 步 sigma 表
   if (
+    !isUpscaleOnly &&
     isEmpty(f.knots) &&
     isEmpty(f.steps) &&
     f.scheduleMode !== 'builtin' &&
@@ -529,14 +573,13 @@ function buildArgs(form, opts) {
   }
 
   // ── ControlNet（仅探测支持时输出）───────────────
-  if (caps.controlnet && !isEmpty(f.controlnet)) {
+  if (!isUpscaleOnly && caps.controlnet && !isEmpty(f.controlnet)) {
     args.push('--controlnet', String(f.controlnet));
-    if (!isEmpty(f.controlVideo)) args.push('--control-video', String(f.controlVideo));
-    if (!isEmpty(f.controlMask)) args.push('--control-mask', String(f.controlMask));
+    if (!isEmpty(f.controlVideo)) args.push('--control', String(f.controlVideo));
   }
 
   // ── 参考 token 裁剪与缓存 ────────────────────────
-  if (!isEmpty(f.refTokens) && (f.refTokens !== 'full')) {
+  if (!isUpscaleOnly && !isEmpty(f.refTokens) && (f.refTokens !== 'full')) {
     let rt = String(f.refTokens);
     if (rt === 'codec' && !isEmpty(f.refTokensDrop)) {
       rt += `:${num(f.refTokensDrop)}`;
@@ -550,7 +593,7 @@ function buildArgs(form, opts) {
     }
     args.push('--ref-tokens', rt);
   }
-  if (!isEmpty(f.refCache) && f.refCache !== 'off') {
+  if (!isUpscaleOnly && !isEmpty(f.refCache) && f.refCache !== 'off') {
     let rc = String(f.refCache);
     if (rc === 'dna' && !isEmpty(f.refCacheSteps)) {
       rc = `dna:${Math.round(num(f.refCacheSteps))}`;
@@ -559,29 +602,33 @@ function buildArgs(form, opts) {
   }
 
   // ── LoRA ─────────────────────────────────────────
-  if (Array.isArray(f.loras)) {
-    const preQuantized = /int4|nvfp4/.test(String(f.checkpoint || '').toLowerCase());
-    const specs = f.loras
-      .filter((l) => l && !isEmpty(l.file))
-      .map((l) => loraSpec(preQuantized && (!l.mode || l.mode === 'none') ? { ...l, mode: 'branch' } : l));
-    if (specs.length === 0 && f.lorasExplicitNone) {
+  if (!isUpscaleOnly) {
+    if (Array.isArray(f.loras)) {
+      const preQuantized = /int4|nvfp4/.test(String(f.checkpoint || '').toLowerCase());
+      const specs = f.loras
+        .filter((l) => l && !isEmpty(l.file))
+        .map((l) => loraSpec(preQuantized && (!l.mode || l.mode === 'none') ? { ...l, mode: 'branch' } : l));
+      if (specs.length === 0 && f.lorasExplicitNone) {
+        args.push('--lora', 'none');
+      } else {
+        pushRepeat('--lora', specs);
+      }
+    } else if (f.loraNone) {
       args.push('--lora', 'none');
-    } else {
-      pushRepeat('--lora', specs);
     }
-  } else if (f.loraNone) {
-    args.push('--lora', 'none');
   }
 
   // ── 量化 ─────────────────────────────────────────
-  const q = f.quant || {};
-  for (const [part, type] of Object.entries(q)) {
-    if (isEmpty(type)) continue;
-    if (!QUANT_PARTS[part]) continue;
-    if (!QUANT_PARTS[part].includes(String(type))) continue;
-    quants.push(`${part}=${type}`);
+  if (!isUpscaleOnly) {
+    const q = f.quant || {};
+    for (const [part, type] of Object.entries(q)) {
+      if (isEmpty(type)) continue;
+      if (!QUANT_PARTS[part]) continue;
+      if (!QUANT_PARTS[part].includes(String(type))) continue;
+      quants.push(`${part}=${type}`);
+    }
+    pushRepeat('--quant', quants);
   }
-  pushRepeat('--quant', quants);
 
   // ── 超分修饰符 ───────────────────────────────────
   const upBase = f.upscaler === '__custom__' ? String(f.upscalerPath || '').trim() : String(f.upscaler || '');
@@ -604,7 +651,7 @@ function buildArgs(form, opts) {
   }
 
   // ── 蒙版修饰符 ───────────────────────────────────
-  if (!isEmpty(f.mask)) {
+  if (!isUpscaleOnly && !isEmpty(f.mask)) {
     let spec = String(f.mask);
     if (BOOL_TRUE(f.maskInvert)) spec += ':invert';
     if (!isEmpty(f.maskGrow) && num(f.maskGrow) !== 0) spec += `:grow=${num(f.maskGrow)}`;

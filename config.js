@@ -1,20 +1,15 @@
 'use strict';
 const path = require('path');
 const fs = require('fs');
-
-const TELA_HOME = process.env.TELA_HOME || 'K:\\tela';
-const TELA_BIN = path.join(TELA_HOME, 'bin', 'tela.exe');
+const os = require('os');
 
 const ROOT = __dirname;
-const UPLOAD_DIR = process.env.TELA_WEB_UPLOADS || path.join(TELA_HOME, 'uploads');
-const OUTPUT_DIR = process.env.TELA_OUTPUT_DIR || path.join(TELA_HOME, 'output');
+const USER_CONFIG_FILE = process.env.TELA_WEB_CONFIG_FILE || path.join(ROOT, '.tela-web.json');
+// 保存的工作流：属于用户数据，放在项目档案目录下（.yoyo/ 已在 .gitignore 内）
+const WORKFLOWS_DIR = process.env.TELA_WEB_WORKFLOWS_DIR || path.join(ROOT, '.yoyo', 'workflows');
 
 const PORT = parseInt(process.env.PORT || '3000', 10);
 const HOST = process.env.HOST || '127.0.0.1';
-
-for (const dir of [UPLOAD_DIR, OUTPUT_DIR]) {
-  try { fs.mkdirSync(dir, { recursive: true }); } catch (e) { /* 已在首次启动时报错 */ }
-}
 
 /** 原子写入用户状态/配置数据，防止中途崩溃造成文件截断 */
 function atomicWriteFileSync(filePath, data, encoding) {
@@ -30,17 +25,93 @@ function atomicWriteFileSync(filePath, data, encoding) {
   }
 }
 
+function readUserConfig() {
+  try {
+    if (!fs.existsSync(USER_CONFIG_FILE)) return {};
+    const parsed = JSON.parse(fs.readFileSync(USER_CONFIG_FILE, 'utf8'));
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed) ? parsed : {};
+  } catch (_) {
+    return {};
+  }
+}
+
+function defaultTelaHome() {
+  const candidates = [
+    path.join(ROOT, 'tela'),
+    path.join(os.homedir(), '.tela'),
+    'K:\\tela',
+  ];
+  for (const dir of candidates) {
+    if (fs.existsSync(path.join(dir, 'bin', 'tela.exe'))) return dir;
+  }
+  for (const dir of candidates) {
+    if (fs.existsSync(dir)) return dir;
+  }
+  return path.join(ROOT, 'tela');
+}
+
+function resolvePaths() {
+  const userCfg = readUserConfig();
+  const telaHome = userCfg.telaHome || process.env.TELA_HOME || defaultTelaHome();
+  const telaBin = path.join(telaHome, 'bin', 'tela.exe');
+  const uploadDir = userCfg.uploadsDir || process.env.TELA_WEB_UPLOADS || path.join(telaHome, 'uploads');
+  const outputDir = userCfg.outputDir || process.env.TELA_OUTPUT_DIR || path.join(telaHome, 'output');
+  const modelsDir = userCfg.modelsDir || process.env.COMFYUI_MODELS || '';
+  const sources = {
+    telaHome: userCfg.telaHome ? 'config' : process.env.TELA_HOME ? 'env' : 'default',
+    uploadDir: userCfg.uploadsDir ? 'config' : process.env.TELA_WEB_UPLOADS ? 'env' : 'default',
+    outputDir: userCfg.outputDir ? 'config' : process.env.TELA_OUTPUT_DIR ? 'env' : 'default',
+    modelsDir: userCfg.modelsDir ? 'config' : process.env.COMFYUI_MODELS ? 'env' : 'default',
+  };
+  return { telaHome, telaBin, uploadDir, outputDir, modelsDir, userCfg, sources };
+}
+
+function ensureRuntimeDirs() {
+  const { uploadDir, outputDir } = resolvePaths();
+  const errors = [];
+  for (const dir of [uploadDir, outputDir]) {
+    try { fs.mkdirSync(dir, { recursive: true }); } catch (e) {
+      errors.push({ dir, message: e.message });
+    }
+  }
+  return errors;
+}
+
+function saveUserConfig(patch) {
+  const cur = readUserConfig();
+  const next = { ...cur };
+  for (const key of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir']) {
+    if (patch && Object.prototype.hasOwnProperty.call(patch, key)) {
+      const val = typeof patch[key] === 'string' ? patch[key].trim() : '';
+      if (val) next[key] = val;
+      else delete next[key];
+    }
+  }
+  atomicWriteFileSync(USER_CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
+  const dirErrors = ensureRuntimeDirs();
+  return { config: resolvePaths(), dirErrors };
+}
+
+ensureRuntimeDirs();
+
 module.exports = {
-  TELA_HOME,
-  TELA_BIN,
+  get TELA_HOME() { return resolvePaths().telaHome; },
+  get TELA_BIN() { return resolvePaths().telaBin; },
   ROOT,
   PUBLIC_DIR: path.join(ROOT, 'public'),
-  UPLOAD_DIR,
-  OUTPUT_DIR,
+  get UPLOAD_DIR() { return resolvePaths().uploadDir; },
+  get OUTPUT_DIR() { return resolvePaths().outputDir; },
+  WORKFLOWS_DIR,
   PORT,
   HOST,
-  TELA_MODELS_ENV: process.env.COMFYUI_MODELS || '',
+  get TELA_MODELS_ENV() { return resolvePaths().modelsDir; },
   JOBS_FILE: process.env.TELA_WEB_JOBS_FILE || path.join(ROOT, '.jobs.json'),
   DRAFT_FILE: process.env.TELA_WEB_DRAFT_FILE || path.join(ROOT, '.draft.json'),
+  TEMPLATES_FILE: process.env.TELA_WEB_TEMPLATES_FILE || path.join(ROOT, '.templates.json'),
+  USER_CONFIG_FILE,
+  readUserConfig,
+  resolvePaths,
+  ensureRuntimeDirs,
+  saveUserConfig,
   atomicWriteFileSync,
 };
