@@ -24,7 +24,10 @@ const S = {
   globalEs: null,
   outputs: [],
   uploads: [],
+  uploadsFilter: 'all',
+  uploadsQuery: '',
   previewFile: null,
+  previewSource: 'output',
   touched: false,
   heroUrl: null,
   compareIds: [],
@@ -2805,32 +2808,86 @@ async function uploadFiles(fileList, asRef) {
   }
 }
 
-async function loadUploads() {
+function fileListSig(files) {
+  if (!Array.isArray(files) || !files.length) return '';
+  return files.map((f) => `${f.name}|${f.size}|${f.mtime}`).join('\n');
+}
+
+async function loadUploads(silent) {
   try {
     const r = await api('/api/uploads');
+    const changed = fileListSig(r.files) !== fileListSig(S.uploads);
     S.uploads = r.files;
-    renderUploads();
-  } catch (e) { /* 忽略 */ }
+    if (changed || !silent) renderUploads();
+  } catch (e) { if (!silent) toast('读取素材失败：' + e.message, 'err'); }
+}
+
+const UPLOAD_KIND_LABEL = { image: '图片', video: '视频', audio: '音频', file: '文件' };
+
+function getFilteredUploads() {
+  const q = (S.uploadsQuery || '').trim().toLowerCase();
+  const kind = S.uploadsFilter || 'all';
+  return S.uploads.filter((f) => {
+    if (kind !== 'all' && f.kind !== kind) return false;
+    if (q && !String(f.name || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
 }
 
 function renderUploads() {
-  $('#uploadsEmpty').classList.toggle('hidden', S.uploads.length > 0);
-  $('#uploadsCount').textContent = S.uploads.length + ' 个文件';
+  const counts = { all: S.uploads.length, image: 0, video: 0, audio: 0 };
+  let totalBytes = 0;
+  for (const f of S.uploads) {
+    if (counts[f.kind] !== undefined) counts[f.kind]++;
+    totalBytes += Number(f.size) || 0;
+  }
+  const filterWrap = $('#uploadsFilter');
+  if (filterWrap) {
+    for (const btn of filterWrap.querySelectorAll('[data-uf]')) {
+      const k = btn.dataset.uf;
+      btn.classList.toggle('active', k === (S.uploadsFilter || 'all'));
+      const em = btn.querySelector('em');
+      if (em && counts[k] !== undefined) em.textContent = counts[k];
+    }
+  }
+  const list = getFilteredUploads();
   $('#cntUploads').textContent = S.uploads.length;
-  $('#uploadList').innerHTML = S.uploads.map((f, i) => {
-    const thumb = f.kind === 'image' ? `<img src="/uploads/${encodeURIComponent(f.stored || f.name)}" alt="">`
-      : f.kind === 'video' ? `<video src="/uploads/${encodeURIComponent(f.stored || f.name)}" muted preload="metadata"></video>`
-      : `<div class="ph">${esc(f.kind === 'audio' ? '音频' : '文件')}</div>`;
+  $('#uploadsCount').textContent = list.length === S.uploads.length
+    ? `${S.uploads.length} 个文件 · ${fmtBytes(totalBytes)}`
+    : `${list.length} / ${S.uploads.length} 个文件`;
+
+  const isEmpty = list.length === 0;
+  $('#uploadsEmpty').classList.toggle('hidden', !isEmpty);
+  if (isEmpty) {
+    $('#uploadsEmptyTitle').textContent = S.uploads.length ? '没有匹配的素材' : '没有上传的素材';
+    $('#uploadsEmptyHint').textContent = S.uploads.length
+      ? '请调整筛选类型或搜索关键词'
+      : '参考图、参考视频、音频会上传到这里，也可直接拖入窗口任意位置';
+  }
+
+  $('#uploadList').innerHTML = list.map((f) => {
+    const idx = S.uploads.indexOf(f);
+    const url = '/uploads/' + encodeURIComponent(f.stored || f.name);
+    const thumb = f.kind === 'image' ? `<img src="${url}" alt="${esc(f.name)}" loading="lazy">`
+      : f.kind === 'video' ? `<video src="${url}" muted preload="metadata" playsinline></video>`
+      : `<div class="ph">${esc(UPLOAD_KIND_LABEL[f.kind] || '文件')}</div>`;
+    const firstBtn = f.kind === 'image'
+      ? `<button type="button" class="btn ghost sm" data-setfirst="${idx}" title="设为首帧关键帧">首帧</button>`
+      : '';
     return `
-      <div class="up-row">
-        <div class="up-thumb">${thumb}</div>
-        <div>
-          <div class="up-name" title="${esc(f.path)}">${esc(f.name)}</div>
-          <div class="up-sub">${esc(f.kind)} · ${fmtBytes(f.size)}</div>
+      <div class="up-card" data-up="${idx}">
+        <div class="up-card-media" data-uppreview="${idx}" title="点击预览">
+          ${thumb}
+          <span class="up-card-tag">${esc(UPLOAD_KIND_LABEL[f.kind] || '文件')}</span>
+          <button type="button" class="up-card-del" data-delupload="${idx}" title="删除">×</button>
         </div>
-        <div class="up-acts">
-          <button class="btn ghost sm" data-addref="${i}">用作参考</button>
-          <button class="btn ghost icon sm danger" data-delupload="${i}" title="删除">×</button>
+        <div class="up-card-body">
+          <div class="up-name" data-uppreview="${idx}" title="${esc(f.path)}">${esc(f.name)}</div>
+          <div class="up-sub">${fmtBytes(f.size)} · ${fmtDateTime(f.mtime).slice(5, 16)}</div>
+          <div class="up-acts">
+            <button type="button" class="btn ghost sm" data-addref="${idx}">用作参考</button>
+            ${firstBtn}
+          </div>
         </div>
       </div>`;
   }).join('');
@@ -2839,8 +2896,9 @@ function renderUploads() {
 async function loadOutputs(silent) {
   try {
     const r = await api('/api/outputs');
+    const changed = fileListSig(r.files) !== fileListSig(S.outputs);
     S.outputs = r.files;
-    renderGallery();
+    if (changed || !silent) renderGallery();
     // 监控台空闲且尚未展示媒体时，默认展示最新一条成片（生成/排队中不覆盖实时预览）
     const curJob = S.monitorJobId ? S.jobs.get(S.monitorJobId) : null;
     const isBusy = curJob && (curJob.status === 'running' || curJob.status === 'queued');
@@ -2902,20 +2960,25 @@ function fmtAspect(w, h) {
 function renderPreviewMeta(info) {
   const el = $('#previewMeta');
   if (!el) return;
-  const items = [
-    ['比例', info.width && info.height ? fmtAspect(info.width, info.height) : '—'],
-    ['分辨率', info.width && info.height ? `${info.width} × ${info.height}` : '—'],
-  ];
+  const items = [];
+  if (info.kind === 'image' || info.kind === 'video') {
+    items.push(['比例', info.width && info.height ? fmtAspect(info.width, info.height) : '—']);
+    items.push(['分辨率', info.width && info.height ? `${info.width} × ${info.height}` : '—']);
+  }
   if (info.kind === 'video') {
     items.push(['帧率', info.fps ? `${info.fps} fps` : '—']);
   }
+  if ((info.kind === 'video' || info.kind === 'audio') && Number.isFinite(info.duration) && info.duration > 0) {
+    items.push(['时长', `${info.duration.toFixed(1)}s`]);
+  }
   items.push(['文件大小', fmtBytes(info.size)]);
-  items.push(['创建时间', fmtDateTime(info.ctime || info.mtime)]);
+  items.push([info.ctime ? '创建时间' : '修改时间', fmtDateTime(info.ctime || info.mtime)]);
   el.innerHTML = items.map(([k, v]) => `<span class="pm-item"><span class="pm-k">${esc(k)}</span><span class="pm-v">${esc(v)}</span></span>`).join('');
 }
 
 function closePreviewModal() {
   S.previewFile = null;
+  S.previewSource = 'output';
   $('#previewModal').classList.add('hidden');
   $('#previewBody').innerHTML = '';
   const metaEl = $('#previewMeta');
@@ -2926,6 +2989,7 @@ function openPreview(idx) {
   const f = S.outputs[idx];
   if (!f) return;
   S.previewFile = f;
+  S.previewSource = 'output';
   const job = findJobForOutput(f);
   const info = {
     kind: f.kind,
@@ -2950,8 +3014,9 @@ function openPreview(idx) {
       if (w && h) {
         info.width = w;
         info.height = h;
-        renderPreviewMeta(info);
       }
+      if (f.kind === 'video' && Number.isFinite(mediaEl.duration)) info.duration = mediaEl.duration;
+      renderPreviewMeta(info);
     };
     mediaEl.addEventListener(f.kind === 'video' ? 'loadedmetadata' : 'load', onReady, { once: true });
   }
@@ -2960,12 +3025,59 @@ function openPreview(idx) {
     if (r.meta.width) info.width = r.meta.width;
     if (r.meta.height) info.height = r.meta.height;
     if (r.meta.fps) info.fps = r.meta.fps;
+    if (r.meta.duration) info.duration = r.meta.duration;
     if (r.meta.size != null) info.size = r.meta.size;
     if (r.meta.ctime) info.ctime = r.meta.ctime;
     renderPreviewMeta(info);
   }).catch(() => {});
   $('#previewDownload').href = f.url + '?download=1';
+  $('#previewCopyPath').classList.add('hidden');
+  $('#previewAddRef').classList.add('hidden');
+  $('#previewSetFirst').classList.add('hidden');
   $('#previewReuseParams').classList.toggle('hidden', !job);
+  $('#previewReuse').classList.toggle('hidden', f.kind !== 'video' && f.kind !== 'image');
+  $('#previewModal').classList.remove('hidden');
+}
+
+function openUploadPreview(idx) {
+  const f = S.uploads[idx];
+  if (!f) return;
+  const url = '/uploads/' + encodeURIComponent(f.stored || f.name);
+  S.previewFile = f;
+  S.previewSource = 'upload';
+  const info = { kind: f.kind, size: f.size, mtime: f.mtime, width: 0, height: 0, duration: 0 };
+  $('#previewTitle').textContent = f.name;
+  if (f.kind === 'video') {
+    $('#previewBody').innerHTML = `<video src="${esc(url)}" controls preload="metadata" playsinline></video>`;
+  } else if (f.kind === 'image') {
+    $('#previewBody').innerHTML = `<img src="${esc(url)}" alt="${esc(f.name)}">`;
+  } else if (f.kind === 'audio') {
+    $('#previewBody').innerHTML = `<audio src="${esc(url)}" controls preload="metadata"></audio>`;
+  } else {
+    $('#previewBody').innerHTML = `<div class="empty"><p>${esc(f.name)}</p><span>${esc(f.path)}</span></div>`;
+  }
+  renderPreviewMeta(info);
+  const mediaEl = $('#previewBody').firstElementChild;
+  if (mediaEl && (f.kind === 'image' || f.kind === 'video' || f.kind === 'audio')) {
+    const ev = f.kind === 'image' ? 'load' : 'loadedmetadata';
+    mediaEl.addEventListener(ev, () => {
+      if (S.previewFile !== f) return;
+      if (f.kind === 'image') {
+        info.width = mediaEl.naturalWidth || 0;
+        info.height = mediaEl.naturalHeight || 0;
+      } else {
+        info.width = mediaEl.videoWidth || 0;
+        info.height = mediaEl.videoHeight || 0;
+        if (Number.isFinite(mediaEl.duration)) info.duration = mediaEl.duration;
+      }
+      renderPreviewMeta(info);
+    }, { once: true });
+  }
+  $('#previewDownload').href = url + '?download=1';
+  $('#previewCopyPath').classList.remove('hidden');
+  $('#previewAddRef').classList.remove('hidden');
+  $('#previewSetFirst').classList.toggle('hidden', f.kind !== 'image');
+  $('#previewReuseParams').classList.add('hidden');
   $('#previewReuse').classList.toggle('hidden', f.kind !== 'video' && f.kind !== 'image');
   $('#previewModal').classList.remove('hidden');
 }
@@ -3390,6 +3502,18 @@ function bindGlobal() {
     if (el) openPreview(Number(el.dataset.out));
   });
 
+  $('#uploadsFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-uf]');
+    if (!b) return;
+    S.uploadsFilter = b.dataset.uf || 'all';
+    renderUploads();
+  });
+  $('#uploadsSearch').addEventListener('input', (e) => {
+    S.uploadsQuery = e.target.value || '';
+    renderUploads();
+  });
+  $('#btnRefreshUploads').addEventListener('click', () => loadUploads());
+
   $('#uploadList').addEventListener('click', async (e) => {
     const del = e.target.closest('[data-delupload]');
     if (del) {
@@ -3404,13 +3528,26 @@ function bindGlobal() {
       } catch (err) { toast('删除失败：' + err.message, 'err'); }
       return;
     }
-    const b = e.target.closest('[data-addref]');
-    if (!b) return;
-    const f = S.uploads[Number(b.dataset.addref)];
-    if (!f) return;
-    S.refs.push({ path: f.path, name: f.name, kind: f.kind, stored: f.stored || '', url: f.url || '', size: '', window: '' });
-    renderForm(); schedulePreview();
-    toast('已加入参考素材', 'ok');
+    const addRef = e.target.closest('[data-addref]');
+    if (addRef) {
+      const f = S.uploads[Number(addRef.dataset.addref)];
+      if (!f) return;
+      S.refs.push({ path: f.path, name: f.name, kind: f.kind, stored: f.stored || '', url: f.url || '', size: '', window: '' });
+      renderForm(); schedulePreview();
+      toast('已加入参考素材', 'ok');
+      return;
+    }
+    const setFirst = e.target.closest('[data-setfirst]');
+    if (setFirst) {
+      const f = S.uploads[Number(setFirst.dataset.setfirst)];
+      if (!f) return;
+      S.form.firstFrame = f.path;
+      renderForm(); schedulePreview();
+      toast('已设为首帧关键帧', 'ok');
+      return;
+    }
+    const prev = e.target.closest('[data-uppreview]');
+    if (prev) openUploadPreview(Number(prev.dataset.uppreview));
   });
 
   $('#paramForm').addEventListener('mouseover', (e) => {
@@ -3540,12 +3677,39 @@ function bindGlobal() {
   $('#previewDelete').addEventListener('click', async () => {
     const f = S.previewFile;
     if (!f) return;
+    const isUpload = S.previewSource === 'upload';
+    const endpoint = isUpload
+      ? '/api/uploads/' + encodeURIComponent(f.stored || f.name)
+      : '/api/outputs/' + encodeURIComponent(f.name);
     try {
-      await api('/api/outputs/' + encodeURIComponent(f.name), { method: 'DELETE' });
+      await api(endpoint, { method: 'DELETE' });
       closePreviewModal();
-      loadOutputs();
+      if (isUpload) loadUploads();
+      else loadOutputs();
       toast('文件已删除');
     } catch (e) { toast('删除失败：' + e.message, 'err'); }
+  });
+  $('#previewCopyPath').addEventListener('click', async () => {
+    const f = S.previewFile;
+    if (!f || !f.path) return;
+    try { await navigator.clipboard.writeText(f.path); toast('路径已复制', 'ok'); }
+    catch (e) { toast('复制失败', 'err'); }
+  });
+  $('#previewAddRef').addEventListener('click', () => {
+    const f = S.previewFile;
+    if (!f) return;
+    S.refs.push({ path: f.path, name: f.name, kind: f.kind, stored: f.stored || '', url: f.url || '', size: '', window: '' });
+    renderForm(); schedulePreview();
+    closePreviewModal();
+    toast('已加入参考素材', 'ok');
+  });
+  $('#previewSetFirst').addEventListener('click', () => {
+    const f = S.previewFile;
+    if (!f || f.kind !== 'image') return;
+    S.form.firstFrame = f.path;
+    renderForm(); schedulePreview();
+    closePreviewModal();
+    toast('已设为首帧关键帧', 'ok');
   });
   $('#previewReuseParams').addEventListener('click', () => {
     const j = findJobForOutput(S.previewFile);
@@ -3556,7 +3720,9 @@ function bindGlobal() {
   $('#previewReuse').addEventListener('click', () => {
     const f = S.previewFile;
     if (!f) return;
-    const full = (S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '')) + '/' + f.name;
+    const full = S.previewSource === 'upload'
+      ? f.path
+      : (S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '')) + '/' + f.name;
     applyScenario('upscale', false);
     S.form.input = full;
     renderForm();

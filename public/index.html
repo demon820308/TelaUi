@@ -175,17 +175,27 @@
 
       <!-- 视图 4：素材库 -->
       <div class="mon-body hidden" id="tab-uploads">
-        <div class="gallery-bar">
-          <span id="uploadsCount">0 个文件</span>
-          <label class="btn ghost sm">
-            上传素材
-            <input type="file" id="fileInput" multiple hidden accept="image/*,video/*,audio/*">
-          </label>
+        <div class="uploads-bar">
+          <div class="uploads-filters" id="uploadsFilter" role="tablist" aria-label="素材类型筛选">
+            <button type="button" class="uploads-pill active" data-uf="all">全部 <em>0</em></button>
+            <button type="button" class="uploads-pill" data-uf="image">图片 <em>0</em></button>
+            <button type="button" class="uploads-pill" data-uf="video">视频 <em>0</em></button>
+            <button type="button" class="uploads-pill" data-uf="audio">音频 <em>0</em></button>
+          </div>
+          <div class="uploads-tools">
+            <input type="search" id="uploadsSearch" class="uploads-search" placeholder="搜索文件名…" autocomplete="off">
+            <span id="uploadsCount" class="uploads-summary">0 个文件</span>
+            <button type="button" class="btn ghost sm" id="btnRefreshUploads">刷新</button>
+            <label class="btn ghost sm">
+              上传素材
+              <input type="file" id="fileInput" multiple hidden accept="image/*,video/*,audio/*">
+            </label>
+          </div>
         </div>
-        <div id="uploadList" class="upload-list"></div>
+        <div id="uploadList" class="uploads-grid"></div>
         <div class="empty" id="uploadsEmpty">
-          <p>没有上传的素材</p>
-          <span>参考图、参考视频、音频会上传到这里，也可直接拖入窗口任意位置</span>
+          <p id="uploadsEmptyTitle">没有上传的素材</p>
+          <span id="uploadsEmptyHint">参考图、参考视频、音频会上传到这里，也可直接拖入窗口任意位置</span>
         </div>
       </div>
 
@@ -281,6 +291,9 @@
       <div class="modal-f">
         <button class="btn danger" id="previewDelete">删除文件</button>
         <a class="btn ghost" id="previewDownload" download>下载</a>
+        <button class="btn ghost hidden" id="previewCopyPath">复制路径</button>
+        <button class="btn ghost hidden" id="previewAddRef">用作参考</button>
+        <button class="btn ghost hidden" id="previewSetFirst">设为首帧</button>
         <button class="btn ghost" id="previewReuseParams">复用参数</button>
         <button class="btn ghost" id="previewReuse">设为超分输入</button>
       </div>
