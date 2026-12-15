@@ -156,6 +156,7 @@ const PARAMS = {
       { value: 'default', label: 'default · Singularity Ref2VA + Pika 6 步' },
       { value: 'anyflow2-ref2va', label: 'anyflow2-ref2va · 4 步 Ref2VA' },
       { value: 'anyflow2-t2va', label: 'anyflow2-t2va · 4 步文生视频' },
+      { value: 'ideogram4.6', label: 'ideogram4.6 · Ideogram 4.6 静帧' },
       { value: 'viggle-remake', label: 'viggle-remake · Viggle Remake 流程' },
     ],
     help: '从 K:/tela/presets/*.txt 动态扫描；显式指定 checkpoint 时预设内模型会被覆盖',
@@ -224,6 +225,21 @@ const PARAMS = {
     flag: '--knots', type: 'text', group: 'sampling',
     label: 'Knots（自定义 sigma 阶梯）',
     help: '逗号分隔，必须以 0.0 结尾；会覆盖 --shift 对视频调度的作用',
+  },
+  guidance: {
+    flag: '--guidance', type: 'text', group: 'sampling',
+    requiresCapability: 'guidance',
+    label: 'CFG 引导策略 (--guidance)',
+    placeholder: 'linear / apg / zero-star / tcfg',
+    suggestions: ['off', 'linear', 'zero-star', 'apg', 'tcfg', 'norm=1.0:post'],
+    help: '0.5.21 新增；支持 off|linear|zero-star[:zero-init]|apg[:eta[:norm_thresh[:momentum]]]|tcfg|norm=<f>[:pre|:post]',
+  },
+  slg: {
+    flag: '--slg', type: 'text', group: 'sampling',
+    requiresCapability: 'slg',
+    label: '跳层引导 (--slg)',
+    placeholder: 'off 或 <blocks>[:scale=f][:range=a..b][:rescale=0..1]',
+    help: '0.5.21 新增；Skip-Layer Guidance',
   },
 
   // ── 性能与显存 ─────────────────────────────────────
@@ -334,6 +350,16 @@ const PARAMS = {
     placeholder: '输出 Hessian 目录',
     help: '采集 DiT 层 Hessian 统计到目录，供 tela quantize --hessians 使用（仅单卡）',
   },
+  refinerResidency: {
+    flag: '--refiner-residency', type: 'select', group: 'perf', default: 'auto',
+    requiresCapability: 'refinerResidency',
+    label: 'Refiner 驻留 (--refiner-residency)',
+    options: [
+      { value: 'auto', label: 'auto · 默认' },
+      { value: 'host', label: 'host · 驻留内存（约 1.5 GiB RAM，省显存）' },
+    ],
+    help: '0.5.21 新增（仅 H3）：设为 host 可节省显存',
+  },
   device: {
     flag: '--device', type: 'number', group: 'perf', default: 0, min: 0, max: 15,
     label: 'GPU 序号',
@@ -349,6 +375,12 @@ const PARAMS = {
     flag: '--refmod', type: 'refmods', group: 'refs', repeat: true,
     label: 'RefMod 预编码模块 (--refmod)',
     help: '格式 name|path[:strength[:copies]]。跳过参考 VAE 编码，直接注入预烘焙模块',
+  },
+  extends: {
+    flag: '--extend', type: 'extends', group: 'refs', repeat: true,
+    requiresCapability: 'extend',
+    label: '视频/音频续写 (--extend)',
+    help: '0.5.21 新增；格式 <path>[:<frames>][:at=<idx>][:no-audio][:soft]',
   },
 
   // ── 超分 ──────────────────────────────────────────
@@ -477,6 +509,12 @@ const PARAMS = {
     label: 'FaceFix 面部修复',
     help: '围绕蒙版包围盒裁切、高细节重绘后无缝贴回画布。需要画布和蒙版，且不能与 remake / 首尾帧 / pins 同用',
     showIf: { key: 'mask', notEmpty: true },
+  },
+  dubVideo: {
+    flag: '--dub', type: 'file', group: 'inpaint', accept: 'video',
+    requiresCapability: 'dub',
+    label: '视频配音 (--dub)',
+    help: '0.5.21 新增；传入目标视频进行配音/对口型',
   },
 
   // ── 长视频窗口 ─────────────────────────────────────
@@ -624,8 +662,30 @@ const PARAMS = {
     label: '覆盖同名文件 (TELA_OVERWRITE=1)',
     help: 'tela 默认不覆盖已存在的输出文件；开启后重跑同名 -o 将直接覆盖',
   },
+  metadata: {
+    flag: '--metadata', type: 'select', group: 'output', default: 'embed',
+    requiresCapability: 'metadata',
+    label: '元数据写入 (--metadata)',
+    options: [
+      { value: 'embed', label: 'embed · 内嵌（默认）' },
+      { value: 'sidecar', label: 'sidecar · 同名 JSON' },
+      { value: 'none', label: 'none · 不写入' },
+    ],
+  },
+  offline: {
+    flag: '--offline', type: 'toggle', group: 'output', default: false, noFlag: true,
+    requiresCapability: 'offline',
+    label: '离线模式 (--offline)',
+    help: '0.5.21 新增；禁止联网拉取模型或资源',
+  },
 
   // ── 附加 ──────────────────────────────────────────
+  fromFile: {
+    flag: '--from', type: 'file', group: 'extra', accept: 'image,video',
+    requiresCapability: 'from',
+    label: '复用参数文件 (--from)',
+    help: '0.5.21 新增；从 .png / .json / .mp4 / .safetensors 恢复生成参数',
+  },
   extraArgs: {
     flag: '', type: 'text', group: 'extra',
     label: '附加参数（原样追加）',

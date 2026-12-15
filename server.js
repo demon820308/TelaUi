@@ -259,6 +259,24 @@ async function fetchAllowlisted(rawUrl, maxRedirects = 6, timeoutMs = 0) {
   throw new Error('下载重定向次数过多');
 }
 
+function withGithubMirror(rawUrl) {
+  const mirror = String(process.env.TELA_GITHUB_MIRROR || '').trim().replace(/\/+$/, '');
+  return mirror && rawUrl.startsWith('https://github.com/') ? `${mirror}/${rawUrl}` : rawUrl;
+}
+
+function downloadViaCurl(url, destPath, timeoutSec = 20) {
+  return new Promise((resolve, reject) => {
+    const p = spawn('curl.exe', [
+      '-sSL', '--fail', '--connect-timeout', String(timeoutSec),
+      '-A', 'TelaUi-Setup/1.0', '-o', destPath, url,
+    ], { windowsHide: true });
+    let err = '';
+    p.stderr.on('data', (c) => { err += c; });
+    p.on('error', reject);
+    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `curl 退出码 ${code}`))));
+  });
+}
+
 function parseVersionNums(v) {
   const m = String(v || '').match(/(\d+)\.(\d+)(?:\.(\d+))?/);
   if (!m) return null;
@@ -279,10 +297,20 @@ async function fetchLatestRelease(force = false) {
   if (!force && releaseCache.data && Date.now() - releaseCache.at < RELEASE_TTL) {
     return releaseCache.data;
   }
+  const apiUrl = 'https://api.github.com/repos/sfumato-ai/tela/releases/latest';
   try {
-    const resp = await fetchAllowlisted('https://api.github.com/repos/sfumato-ai/tela/releases/latest', 4, 4000);
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-    const json = await resp.json();
+    let json;
+    try {
+      const resp = await fetchAllowlisted(apiUrl, 4, 4000);
+      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+      json = await resp.json();
+    } catch (fetchErr) {
+      const curlRes = await execQuick('curl.exe', [
+        '-sL', '--fail', '--connect-timeout', '4', '-A', 'TelaUi-Setup/1.0', apiUrl,
+      ], 5000);
+      if (!curlRes.ok || !curlRes.out) throw fetchErr;
+      json = JSON.parse(curlRes.out);
+    }
     const tag = String(json.tag_name || '').trim();
     const out = {
       ok: !!tag,
@@ -339,29 +367,44 @@ async function runOneClickInstall(targetHome, cudaVariant) {
   };
 
   try {
-    const resp = await fetchAllowlisted(downloadUrl);
-    if (!resp.ok || !resp.body) {
-      throw new Error(`下载失败: HTTP ${resp.status}`);
-    }
-    const total = Number(resp.headers.get('content-length') || 0);
-    installTask.totalBytes = total;
-    installTask.message = `正在下载 ${zipName}…`;
-
-    const ws = fs.createWriteStream(zipPath);
-    const reader = resp.body.getReader();
-    let received = 0;
+    const targetUrl = withGithubMirror(downloadUrl);
+    let downloadedByCurl = false;
     try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.byteLength;
-        ws.write(Buffer.from(value));
-        installTask.downloadedBytes = received;
-        if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
+      const resp = targetUrl === downloadUrl
+        ? await fetchAllowlisted(targetUrl, 6, 15000)
+        : await fetch(targetUrl, { headers: { 'User-Agent': 'TelaUi-Setup/1.0' }, signal: AbortSignal.timeout(15000) });
+      if (!resp.ok || !resp.body) {
+        throw new Error(`下载失败: HTTP ${resp.status}`);
       }
-    } finally {
-      await new Promise((res) => ws.end(res));
+      const total = Number(resp.headers.get('content-length') || 0);
+      installTask.totalBytes = total;
+      installTask.message = `正在下载 ${zipName}…`;
+
+      const ws = fs.createWriteStream(zipPath);
+      const reader = resp.body.getReader();
+      let received = 0;
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          received += value.byteLength;
+          ws.write(Buffer.from(value));
+          installTask.downloadedBytes = received;
+          if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
+        }
+      } finally {
+        await new Promise((res) => ws.end(res));
+      }
+    } catch (fetchErr) {
+      installTask.message = `直连受阻，尝试系统代理下载 ${zipName}…`;
+      try {
+        await downloadViaCurl(targetUrl, zipPath, 20);
+        downloadedByCurl = true;
+      } catch (curlErr) {
+        throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可设置 HTTPS_PROXY / TELA_GITHUB_MIRROR 或手动下载）`);
+      }
     }
+    if (downloadedByCurl) installTask.progress = 85;
 
     installTask.state = 'extracting';
     installTask.progress = 88;
@@ -518,7 +561,11 @@ function listStoryboards() {
 
 function detectCapabilities(force) {
   if (!force && capCache) return Promise.resolve(capCache);
-  const emptyCaps = { controlnet: false, refmod: false, shots: false, quantize: false };
+  const emptyCaps = {
+    controlnet: false, refmod: false, shots: false, quantize: false,
+    extend: false, guidance: false, slg: false, dub: false,
+    from: false, metadata: false, offline: false, refinerResidency: false,
+  };
   if (!fs.existsSync(cfg.TELA_HOME) || !fs.existsSync(cfg.TELA_BIN)) {
     return Promise.resolve(emptyCaps);
   }
@@ -536,6 +583,14 @@ function detectCapabilities(force) {
         refmod: /(?:^|\s)tela\s+refmod\b|--refmod\b/i.test(out),
         shots: /--shots\b/i.test(out),
         quantize: /(?:^|\s)tela\s+quantize\b/i.test(out),
+        extend: /--extend\b/i.test(out),
+        guidance: /--guidance\b/i.test(out),
+        slg: /--slg\b/i.test(out),
+        dub: /--dub\b/i.test(out),
+        from: /--from\b/i.test(out),
+        metadata: /--metadata\b/i.test(out),
+        offline: /--offline\b/i.test(out),
+        refinerResidency: /--refiner-residency\b/i.test(out),
       };
       if (out.trim()) capCache = caps;
       resolve(caps);
@@ -2321,18 +2376,41 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
-server.listen(cfg.PORT, cfg.HOST, () => {
+server.once('listening', () => {
+  server.removeAllListeners('error');
+  const actualPort = server.address().port;
+  const url = `http://${cfg.HOST}:${actualPort}`;
   console.log('┌──────────────────────────────────────────────┐');
   console.log('│  tela Web 控制台                              │');
   console.log('└──────────────────────────────────────────────┘');
-  console.log(`  地址:   http://${cfg.HOST}:${cfg.PORT}`);
+  console.log(`  地址:   ${url}`);
   console.log(`  tela:   ${cfg.TELA_BIN}`);
   console.log(`  模型:   ${cfg.TELA_MODELS_ENV || '(未设置 COMFYUI_MODELS)'}`);
   console.log(`  成片:   ${cfg.OUTPUT_DIR}`);
   console.log(`  上传:   ${cfg.UPLOAD_DIR}`);
   console.log('');
   console.log('  按 Ctrl+C 停止');
+  if (process.env.TELA_OPEN_BROWSER === '1' && !process.env.TELA_NO_BROWSER) {
+    try {
+      spawn('explorer', [`${url}/`], { detached: true, stdio: 'ignore', windowsHide: true }).unref();
+    } catch (_) {}
+  }
 });
+
+function listenWithFallback(port, host, attemptsLeft = 20) {
+  server.once('error', (err) => {
+    if (err && err.code === 'EADDRINUSE' && attemptsLeft > 0 && port < 65535) {
+      console.log(`[server] 端口 ${port} 已被占用，尝试端口 ${port + 1}...`);
+      return listenWithFallback(port + 1, host, attemptsLeft - 1);
+    }
+    console.error(`[server] 启动失败: ${err ? err.message : err}`);
+    process.exit(1);
+  });
+  server.listen(port, host);
+}
+
+// shortcut: 端口被占用时最多顺延 20 次，通常足够本地多开或避开冲突
+listenWithFallback(cfg.PORT, cfg.HOST);
 
 process.on('SIGINT', () => {
   console.log('\n正在停止 tela Web 控制台（node server.js）；若出现 Terminate batch job (Y/N)? 请按 Y 回车结束 start.bat');

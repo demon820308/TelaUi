@@ -43,6 +43,7 @@ function validate(form, opts) {
   const frames = num(f.frames);
   const isStill = frames === 1 || (f.outputExt && isImageExt(f.outputExt));
   const hasShots = (Array.isArray(f.shots) && f.shots.length > 0) || !isEmpty(f.shotsPath);
+  const hasFrom = !isEmpty(f.fromFile);
 
   if (hasShots) {
     if (f.engineMode === 'resident') {
@@ -67,7 +68,7 @@ function validate(form, opts) {
         }
       });
     }
-  } else if (isEmpty(f.prompt) && f.scenario !== 'upscale') {
+  } else if (isEmpty(f.prompt) && f.scenario !== 'upscale' && !hasFrom) {
     errors.push({ field: 'prompt', msg: '提示词不能为空' });
   }
 
@@ -404,6 +405,42 @@ function validate(form, opts) {
     }
   }
 
+  // --extend 约束
+  const exts = Array.isArray(f.extends) ? f.extends.filter((e) => e && !isEmpty(e.path)) : [];
+  if (exts.length > 0) {
+    if (f.scenario === 'upscale') {
+      errors.push({ field: 'extends', msg: '--extend 不能用于纯超分模式' });
+    } else if (isStill || (!Number.isNaN(frames) && frames > 0 && frames < 5)) {
+      errors.push({ field: 'extends', msg: '--extend 需要多帧视频生成（frames >= 5）' });
+    }
+    if (hasShots) {
+      errors.push({ field: 'extends', msg: '--extend 不能与 --shots 同用' });
+    }
+    exts.forEach((ex, idx) => {
+      if (!isEmpty(ex.frames)) {
+        const ef = num(ex.frames);
+        if (!Number.isInteger(ef) || ef < 1) {
+          errors.push({ field: 'extends', msg: `第 ${idx + 1} 条 --extend 的帧数必须为正整数` });
+        }
+      }
+      if (!isEmpty(ex.at)) {
+        const ea = num(ex.at);
+        if (!Number.isInteger(ea) || ea < 0) {
+          errors.push({ field: 'extends', msg: `第 ${idx + 1} 条 --extend 的起始帧 at 必须为非负整数` });
+        }
+      }
+    });
+  }
+
+  // --dub 约束
+  if (!isEmpty(f.dubVideo)) {
+    if (f.scenario === 'upscale') {
+      errors.push({ field: 'dubVideo', msg: '--dub 不能用于纯超分模式' });
+    } else if (isStill || (!Number.isNaN(frames) && frames > 0 && frames < 5)) {
+      errors.push({ field: 'dubVideo', msg: '--dub 需要多帧视频生成（frames >= 5）' });
+    }
+  }
+
   // 显存预算提醒
   const vb = String(f.vramBudget || '');
   if (vb === '12gb' || vb === '16gb' || vb === '24gb') {
@@ -439,6 +476,16 @@ function refmodSpec(m) {
   return parts.join(':');
 }
 
+/** 把 Extend 条目拼成 --extend 的值：<path>[:<frames>][:at=<idx>][:no-audio][:soft] */
+function extendSpec(e) {
+  let spec = String(e.path).trim();
+  if (!isEmpty(e.frames) && !Number.isNaN(num(e.frames))) spec += `:${Math.round(num(e.frames))}`;
+  if (!isEmpty(e.at) && !Number.isNaN(num(e.at))) spec += `:at=${Math.round(num(e.at))}`;
+  if (BOOL_TRUE(e.noAudio)) spec += ':no-audio';
+  if (BOOL_TRUE(e.soft)) spec += ':soft';
+  return spec;
+}
+
 /**
  * 构建 tela render 的 argv（不含可执行文件本身）。
  * 返回 { args: string[], pretty: string }
@@ -469,6 +516,12 @@ function buildArgs(form, opts) {
   if (!isUpscaleOnly && Array.isArray(f.refmods)) {
     const specs = f.refmods.filter((m) => m && !isEmpty(m.name)).map(refmodSpec);
     pushRepeat('--refmod', specs);
+  }
+
+  // ── 视频/音频续写 → --extend ────────────────────
+  if (!isUpscaleOnly && caps.extend !== false && Array.isArray(f.extends)) {
+    const specs = f.extends.filter((e) => e && !isEmpty(e.path)).map(extendSpec);
+    pushRepeat('--extend', specs);
   }
 
   // ── 多镜头故事板 → --shots ──────────────────────
@@ -507,7 +560,7 @@ function buildArgs(form, opts) {
 
   // ── 场景化参数 ───────────────────────────────────
   const HANDLED = new Set([
-    'input', 'refs', 'refmods', 'loras', 'shots', 'shotsPath',
+    'input', 'refs', 'refmods', 'extends', 'loras', 'shots', 'shotsPath',
     'audio', 'audioPath', 'audioWindow',
     'firstFrame', 'lastFrame', 'pins', 'keyframeUntil', 'remake',
     'refTokens', 'refTokensDrop', 'refTokensSigma', 'refCache', 'refCacheSteps',
@@ -516,7 +569,7 @@ function buildArgs(form, opts) {
     'upscalerDetail', 'upscalerInterval', 'upscalerColorFix', 'upscalerBatch',
     'upscalerOverlap', 'upscalerTile', 'upscalerTileOverlap', 'upscalerNoise', 'upscalerSeed',
     'controlnet', 'controlVideo',
-    'quant', 'outputPath', 'outputExt', 'overwrite', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
+    'quant', 'outputPath', 'outputExt', 'overwrite', 'offline', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
   ]);
 
   for (const [key, def] of Object.entries(PARAMS)) {
@@ -657,6 +710,11 @@ function buildArgs(form, opts) {
     if (!isEmpty(f.maskGrow) && num(f.maskGrow) !== 0) spec += `:grow=${num(f.maskGrow)}`;
     if (!isEmpty(f.maskFeather) && num(f.maskFeather) !== 0) spec += `:feather=${num(f.maskFeather)}`;
     args.push('--mask', spec);
+  }
+
+  // ── 离线模式 ─────────────────────────────────────
+  if (caps.offline !== false && BOOL_TRUE(f.offline)) {
+    args.push('--offline');
   }
 
   // ── 附加参数 ─────────────────────────────────────
@@ -870,5 +928,6 @@ module.exports = {
   tokenize,
   loraSpec,
   refmodSpec,
+  extendSpec,
   parseAudioWindowMs,
 };

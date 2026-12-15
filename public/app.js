@@ -6,6 +6,7 @@ const S = {
   form: {},
   refs: [],
   refmods: [],
+  extends: [],
   loras: [],
   shots: [
     { prompt: '', seconds: '3', frames: '', seed: '', chain: false },
@@ -222,6 +223,7 @@ function buildDraftPayload() {
     form,
     refs: S.refs,
     refmods: S.refmods,
+    extends: S.extends,
     loras: S.loras,
     shots: S.shots,
     quant: S.quant,
@@ -264,6 +266,7 @@ function applySnapshot(d, skipRemoteDraft, opts) {
   if (isBuiltin) {
     S.refs = [];
     S.refmods = [];
+    S.extends = [];
     S.quant = {};
     S.manualWindow = false;
   }
@@ -303,6 +306,7 @@ function applySnapshot(d, skipRemoteDraft, opts) {
     }));
   }
   S.refmods = Array.isArray(d.refmods) ? d.refmods : [];
+  S.extends = Array.isArray(d.extends) ? d.extends : [];
   if (Array.isArray(d.loras)) S.loras = d.loras;
   if (Array.isArray(d.shots) && d.shots.length) S.shots = d.shots;
   if (d.quant && typeof d.quant === 'object') S.quant = d.quant;
@@ -476,7 +480,7 @@ function applyScenario(id, first, skipSave) {
   }
 
   S.loras = (scn.defaults && scn.defaults.loras) ? scn.defaults.loras.map((l) => ({ ...l })) : [];
-  if (scn.hide.includes('refs')) { S.refs = []; S.refmods = []; }
+  if (scn.hide.includes('refs')) { S.refs = []; S.refmods = []; S.extends = []; }
 
   if (S.status && S.form.checkpoint) {
     const have = (S.status.data.models.checkpoints || []).some((c) => c.name === S.form.checkpoint);
@@ -526,12 +530,15 @@ function renderForm() {
     parts.push(renderField('textEncoder', S.schema.params.textEncoder));
   }
 
-  // 3. 参考素材与 RefMod
+  // 3. 参考素材、RefMod 与续写
+  const caps = (S.schema && S.schema.capabilities) || {};
   if (!hidden.has('refs')) {
     parts.push(renderRefsSection());
     parts.push(renderRefmodsSection());
-  } else if (S.refmods.length > 0) {
-    parts.push(renderRefmodsSection());
+    if (caps.extend) parts.push(renderExtendsSection());
+  } else {
+    if (S.refmods.length > 0) parts.push(renderRefmodsSection());
+    if (caps.extend && S.extends.length > 0) parts.push(renderExtendsSection());
   }
 
   // 4. 提示词 或 多镜头分镜编排
@@ -584,11 +591,13 @@ function renderForm() {
          ${renderScheduleSection()}`
       : '';
     const loraInline = !hidden.has('lora') ? renderLoraInline() : '';
-    const caps = (S.schema && S.schema.capabilities) || {};
     const advModelKeys = ['preset', 'imageVae', 'dwdAdapter', 'platoKey', 'dial'];
     if (caps.controlnet) advModelKeys.push('controlnet', 'controlVideo');
     const extraModel = !hidden.has('model')
       ? advModelKeys.map((k) => renderField(k, S.schema.params[k])).join('')
+      : '';
+    const guidanceFields = !hidden.has('sampling')
+      ? `${renderField('guidance', S.schema.params.guidance)}${renderField('slg', S.schema.params.slg)}`
       : '';
     const negField = !hidden.has('prompt') ? renderField('promptNeg', S.schema.params.promptNeg) : '';
 
@@ -599,11 +608,11 @@ function renderForm() {
         <div class="group-body">${topRow}${sampRow}${loraInline}</div>
       </details>`);
 
-    if (negField || extraModel) {
+    if (negField || extraModel || guidanceFields) {
       parts.push(`
         <details class="group" data-group="adv_model">
           <summary>高级模型与提示词 <span>Advanced</span></summary>
-          <div class="group-body">${negField}${extraModel}</div>
+          <div class="group-body">${negField}${guidanceFields}${extraModel}</div>
         </details>`);
     }
   }
@@ -656,6 +665,7 @@ function renderForm() {
               ${renderField('gpuLimit', S.schema.params.gpuLimit, true)}
             </div>
             ${renderField('qkvChunk', S.schema.params.qkvChunk, true)}
+            ${renderField('refinerResidency', S.schema.params.refinerResidency, true)}
             ${renderField('spillDir', S.schema.params.spillDir)}
             ${renderField('captureHessians', S.schema.params.captureHessians)}
           </div>
@@ -737,7 +747,7 @@ function renderResAndDurSection() {
       <label for="calcDur">目标时长 <span>Duration</span></label>
       <div class="dur-row">
         <div class="input-unit" title="输入目标秒数，自动对齐到 17k+5 帧">
-          <input type="number" id="calcDur" step="any" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}">
+          <input type="number" id="calcDur" step="0.1" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}">
           <span>秒</span>
         </div>
         <div class="dur-info" id="durReadout">${frames} 帧 · ${durSec} 秒 @ 24 fps</div>
@@ -1112,6 +1122,28 @@ function renderRefmodsSection() {
     </div>`;
 }
 
+function renderExtendsSection() {
+  const libItems = getFileLibraryItems('video');
+  const rows = S.extends.map((e, i) => `
+    <div class="extend-row" data-i="${i}">
+      <input type="text" list="dl_extend_files" data-extpath="${i}" placeholder="视频路径（从素材库/成片库选择或粘贴路径）" value="${esc(e.path || '')}">
+      <input type="number" step="1" min="1" data-extframes="${i}" placeholder="帧数" title="续写帧数（可选）" value="${e.frames ?? ''}">
+      <input type="number" step="1" min="0" data-extat="${i}" placeholder="at=" title="起始帧索引 at=<idx>（可选）" value="${e.at ?? ''}">
+      <label class="inline-check" title=":no-audio 忽略原音轨"><input type="checkbox" data-extnoaudio="${i}" ${e.noAudio ? 'checked' : ''}> 无音</label>
+      <label class="inline-check" title=":soft 柔和衔接"><input type="checkbox" data-extsoft="${i}" ${e.soft ? 'checked' : ''}> 柔和</label>
+      <button type="button" class="btn ghost icon sm danger" data-extdel="${i}" title="移除">×</button>
+    </div>`).join('');
+  return `
+    <div class="field">
+      <div class="lora-head">
+        <span>视频/音频续写 (--extend)</span>
+        <button type="button" class="link-btn" id="btnAddExtend">+ 添加</button>
+      </div>
+      <datalist id="dl_extend_files">${libItems.map((x) => `<option value="${esc(x.path)}">${esc(x.name)}</option>`).join('')}</datalist>
+      ${rows || '<div class="help">可选：接续已有视频或音频生成后续片段（0.5.21 新增）</div>'}
+    </div>`;
+}
+
 function renderShotsInline() {
   const shots = Array.isArray(S.shots) && S.shots.length
     ? S.shots
@@ -1129,7 +1161,7 @@ function renderShotsInline() {
       </div>
       <textarea rows="2" data-shot-idx="${i}" data-shot-key="prompt" placeholder="描述镜头 ${i + 1} 的画面内容…">${esc(sh.prompt || '')}</textarea>
       <div class="row-3-eq">
-        <div class="field"><label>时长 (秒)</label><input type="number" step="0.5" min="0.5" max="30" data-shot-idx="${i}" data-shot-key="seconds" placeholder="3" value="${esc(sh.seconds ?? '')}"></div>
+        <div class="field"><label>时长 (秒)</label><input type="number" step="0.1" min="0.2" max="30" data-shot-idx="${i}" data-shot-key="seconds" placeholder="3" value="${esc(sh.seconds ?? '')}"></div>
         <div class="field"><label>或帧数</label><input type="number" step="1" min="5" max="1433" data-shot-idx="${i}" data-shot-key="frames" placeholder="自动" value="${esc(sh.frames ?? '')}"></div>
         <div class="field"><label>独立种子</label><input type="number" data-shot-idx="${i}" data-shot-key="seed" placeholder="跟随全局" value="${esc(sh.seed ?? '')}"></div>
       </div>
@@ -1397,6 +1429,21 @@ function bindFormEvents() {
     } else if (t.dataset.refmodcopies != null) {
       S.refmods[t.dataset.refmodcopies].copies = t.value === '' ? '' : Number(t.value);
       schedulePreview();
+    } else if (t.dataset.extpath != null) {
+      S.extends[t.dataset.extpath].path = t.value.trim();
+      schedulePreview();
+    } else if (t.dataset.extframes != null) {
+      S.extends[t.dataset.extframes].frames = t.value === '' ? '' : Number(t.value);
+      schedulePreview();
+    } else if (t.dataset.extat != null) {
+      S.extends[t.dataset.extat].at = t.value === '' ? '' : Number(t.value);
+      schedulePreview();
+    } else if (t.dataset.extnoaudio != null) {
+      S.extends[t.dataset.extnoaudio].noAudio = t.checked;
+      schedulePreview();
+    } else if (t.dataset.extsoft != null) {
+      S.extends[t.dataset.extsoft].soft = t.checked;
+      schedulePreview();
     } else if (t.dataset.shotChain != null) {
       const idx = Number(t.dataset.shotChain);
       if (S.shots[idx]) S.shots[idx].chain = t.checked;
@@ -1487,6 +1534,12 @@ function bindFormEvents() {
       renderForm(); schedulePreview();
     } else if (b.id === 'btnAddRefmod') {
       S.refmods.push({ name: '', strength: 1, copies: '' });
+      renderForm(); schedulePreview();
+    } else if (d.extdel != null) {
+      S.extends.splice(Number(d.extdel), 1);
+      renderForm(); schedulePreview();
+    } else if (b.id === 'btnAddExtend') {
+      S.extends.push({ path: '', frames: '', at: '', noAudio: false, soft: false });
       renderForm(); schedulePreview();
     } else if (b.id === 'btnClearShotsPath') {
       delete S.form.shotsPath;
@@ -1774,6 +1827,13 @@ function buildFormPayload() {
     strength: m.strength,
     copies: m.copies,
   }));
+  f.extends = S.extends.filter((e) => e && e.path).map((e) => ({
+    path: e.path,
+    frames: e.frames,
+    at: e.at,
+    noAudio: !!e.noAudio,
+    soft: !!e.soft,
+  }));
   f.loras = S.loras.filter((l) => l.file);
   f.quant = S.quant;
   if (S.scenario === 'storyboard' && !f.shotsPath) {
@@ -1814,6 +1874,8 @@ function renderIssues(errors, warnings) {
     dwdAdapter: 'DWD', upscaler: '超分', upscalerPath: '超分路径', upscalerBatch: '超分批帧',
     previewScale: '预览缩放', vramBudget: '显存', checkpoint: '模型', knots: '采样表',
     shots: '多镜头', controlnet: 'ControlNet', controlVideo: '控制视频',
+    extends: '续写', dubVideo: '配音', fromFile: '复用参数', guidance: '引导策略',
+    slg: 'SLG', metadata: '元数据', offline: '离线模式', refinerResidency: 'Refiner',
   };
   const items = [
     ...errors.map((e) => ({ k: 'err', f: e.field, m: e.msg })),
@@ -2232,9 +2294,10 @@ function reuseJob(j, randSeedAndRun) {
       }))
     : [];
   S.refmods = Array.isArray(f.refmods) ? f.refmods.map((m) => ({ ...m })) : [];
+  S.extends = Array.isArray(f.extends) ? f.extends.map((e) => ({ ...e })) : [];
   S.loras = Array.isArray(f.loras) ? f.loras.map((l) => ({ ...l })) : [];
   S.quant = f.quant && typeof f.quant === 'object' ? { ...f.quant } : {};
-  delete f.refs; delete f.refmods; delete f.loras; delete f.quant; delete f.scenario;
+  delete f.refs; delete f.refmods; delete f.extends; delete f.loras; delete f.quant; delete f.scenario;
   S.form = f;
   S.accelMode = inferAccelMode(S.form);
   if (S.accelMode === 'tela') S.accelProfiles.tela = pickTelaAccel(S.form);
@@ -3550,19 +3613,26 @@ function bindGlobal() {
     if (prev) openUploadPreview(Number(prev.dataset.uppreview));
   });
 
+  const hideRefHoverPop = () => {
+    const pop = $('#refHoverPreview');
+    if (!pop) return;
+    pop.classList.add('hidden');
+    const v = pop.querySelector('video');
+    if (v) v.pause();
+  };
   $('#paramForm').addEventListener('mouseover', (e) => {
     const thumb = e.target.closest('.ref-thumb');
-    const img = thumb && thumb.querySelector('img');
-    if (!img || !img.getAttribute('src')) return;
+    const media = thumb && thumb.querySelector('img, video');
+    const src = media && (media.currentSrc || media.getAttribute('src'));
+    if (!media || !src) return;
+    const isVideo = media.tagName === 'VIDEO';
     let pop = $('#refHoverPreview');
     if (!pop) {
       pop = document.createElement('div');
       pop.id = 'refHoverPreview';
       pop.className = 'ref-hover-pop hidden';
-      pop.innerHTML = '<img>';
       document.body.appendChild(pop);
     }
-    const popImg = pop.querySelector('img');
     const place = () => {
       const r = thumb.getBoundingClientRect();
       const pw = pop.offsetWidth || 334;
@@ -3572,21 +3642,33 @@ function bindGlobal() {
       pop.style.left = left + 'px';
       pop.style.top = top + 'px';
     };
-    popImg.onload = place;
-    popImg.src = img.src;
+    if (isVideo) {
+      let popVid = pop.querySelector('video');
+      if (!popVid) {
+        pop.innerHTML = '<video muted autoplay loop playsinline></video>';
+        popVid = pop.querySelector('video');
+      }
+      popVid.onloadedmetadata = place;
+      if (popVid.getAttribute('src') !== src) popVid.src = src;
+      popVid.play().catch(() => {});
+    } else {
+      let popImg = pop.querySelector('img');
+      if (!popImg) {
+        pop.innerHTML = '<img>';
+        popImg = pop.querySelector('img');
+      }
+      popImg.onload = place;
+      if (popImg.getAttribute('src') !== src) popImg.src = src;
+    }
     pop.classList.remove('hidden');
     place();
   });
   $('#paramForm').addEventListener('mouseout', (e) => {
     const thumb = e.target.closest('.ref-thumb');
     if (!thumb || (e.relatedTarget && thumb.contains(e.relatedTarget))) return;
-    const pop = $('#refHoverPreview');
-    if (pop) pop.classList.add('hidden');
+    hideRefHoverPop();
   });
-  window.addEventListener('scroll', () => {
-    const pop = $('#refHoverPreview');
-    if (pop) pop.classList.add('hidden');
-  }, true);
+  window.addEventListener('scroll', hideRefHoverPop, true);
 
   // 弹层与快捷键
   document.addEventListener('click', (e) => {

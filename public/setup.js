@@ -151,18 +151,25 @@
     const vramData = d.vram || {};
     const ramData = d.ram || {};
     const modelsData = d.models || {};
-    const assets = s.assets || {};
-    const res = s.resident || {};
+    const ckCount = Array.isArray(modelsData.checkpoints) ? modelsData.checkpoints.length : 0;
+    const hasMediaTools = check.ffmpeg !== false && check.ffprobe !== false;
+    const allReady = ok && ckCount > 0 && hasMediaTools;
 
     el.querySelector('#setupTitle').textContent = stateHeading(s.setupState || check.setupState, ok);
     const diagEl = el.querySelector('#setupDiagMsg');
-    diagEl.className = 'setup-sub' + (ok ? ' ok' : '');
+    diagEl.className = 'setup-sub' + (allReady ? ' ok' : '');
     const ver = d.version || (d.build && d.build.version) || '';
     const abi = d.abi_version != null ? ` · abi v${d.abi_version}` : '';
-    diagEl.textContent = ok
-      ? `Tela 运行正常${ver ? ` (${ver}${abi})` : ''}，所有核心路径与依赖均已就绪。`
-      : (s.error || '请检查 Tela 主目录与模型目录配置。');
-    el.querySelector('#btnSetupClose').textContent = ok ? '关闭' : '稍后处理';
+    if (!ok) {
+      diagEl.textContent = s.error || '请检查 Tela 主目录与模型目录配置。';
+    } else if (ckCount === 0) {
+      diagEl.textContent = `Tela 已就绪${ver ? ` (${ver}${abi})` : ''}，但未检测到主模型文件，请在下方选择或配置模型目录。`;
+    } else if (!hasMediaTools) {
+      diagEl.textContent = `Tela 已就绪${ver ? ` (${ver}${abi})` : ''}，但缺少 ffmpeg/ffprobe，音视频处理将受限。`;
+    } else {
+      diagEl.textContent = `Tela 运行正常${ver ? ` (${ver}${abi})` : ''}，所有核心路径与依赖均已就绪。`;
+    }
+    el.querySelector('#btnSetupClose').textContent = allReady ? '关闭' : '稍后处理';
 
     // 回填当前已设置的所有路径
     const cfgInfo = s.config || {};
@@ -183,7 +190,8 @@
     const vramTotal = gpuData.vram_total_mb ?? vramData.total_mib;
     const ramAvail = hostData.ram_avail_mb ?? ramData.avail_mib;
     const ramTotal = hostData.ram_total_mb ?? ramData.total_mib;
-    const ckCount = Array.isArray(modelsData.checkpoints) ? modelsData.checkpoints.length : 0;
+    const assets = s.assets || {};
+    const res = s.resident || {};
     const loraCount = Array.isArray(modelsData.loras) ? modelsData.loras.length : 0;
     const rmCount = Array.isArray(assets.refmods) ? assets.refmods.length : 0;
 
@@ -412,7 +420,8 @@
     close,
     onStatus(r) {
       lastStatus = r;
-      if (r && !r.ok && !dismissedOnce) open(r);
+      const missingModels = r && r.ok && r.data && r.data.models && Array.isArray(r.data.models.checkpoints) && r.data.models.checkpoints.length === 0;
+      if (r && (!r.ok || missingModels) && !dismissedOnce) open(r);
       else if (r && r.ok && modalEl && !modalEl.classList.contains('hidden')) {
         loadCheck(r);
       }

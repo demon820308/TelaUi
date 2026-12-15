@@ -8,7 +8,7 @@ const USER_CONFIG_FILE = process.env.TELA_WEB_CONFIG_FILE || path.join(ROOT, '.t
 // 保存的工作流：属于用户数据，放在项目档案目录下（.yoyo/ 已在 .gitignore 内）
 const WORKFLOWS_DIR = process.env.TELA_WEB_WORKFLOWS_DIR || path.join(ROOT, '.yoyo', 'workflows');
 
-const PORT = parseInt(process.env.PORT || '3000', 10);
+const PORT = parseInt(process.env.PORT || '8189', 10);
 const HOST = process.env.HOST || '127.0.0.1';
 
 /** 原子写入用户状态/配置数据，防止中途崩溃造成文件截断 */

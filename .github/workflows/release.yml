@@ -1,0 +1,106 @@
+name: Release Windows Bundle
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      version:
+        description: '发布版本号（留空则自动与 sfumato-ai/tela 最新版本一致）'
+        required: false
+        default: ''
+
+permissions:
+  contents: write
+
+jobs:
+  release-windows:
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Resolve release version (sync with sfumato-ai/tela)
+        id: ver
+        shell: pwsh
+        run: |
+          $ver = "${{ github.event.inputs.version }}".Trim()
+          if (-not $ver -and "${{ github.ref_type }}" -eq "tag") {
+            $ver = "${{ github.ref_name }}".Trim()
+          }
+          if (-not $ver) {
+            $rel = Invoke-RestMethod -Uri "https://api.github.com/repos/sfumato-ai/tela/releases/latest" -Headers @{ "User-Agent" = "TelaUi-Release" }
+            $ver = [string]$rel.tag_name
+          }
+          if (-not $ver) { throw "无法获取发布版本号" }
+          if (-not $ver.StartsWith("v")) { $ver = "v$ver" }
+          "tag=$ver" | Out-File -FilePath $env:GITHUB_OUTPUT -Append
+          Write-Host "Release tag: $ver"
+
+      - name: Stage clean project files
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "stage\TelaUi"
+          if (Test-Path $stage) { Remove-Item $stage -Recurse -Force }
+          New-Item -ItemType Directory -Path $stage -Force | Out-Null
+
+          robocopy "$env:GITHUB_WORKSPACE" "$stage" /E /NFL /NDL /NJH /NJS `
+            /XD .git .github .yoyo .agents node_modules dist tela `
+            /XF .draft.json .jobs.json .templates.json .templates.usage.json .tela-web.json .*.tmp.* pack.bat | Out-Null
+          if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+
+      - name: Bundle portable Node.js (LTS win-x64)
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "stage\TelaUi"
+          $idx = Invoke-RestMethod -Uri "https://nodejs.org/dist/index.json"
+          $lts = ($idx | Where-Object { $_.lts } | Select-Object -First 1).version
+          if (-not $lts) { throw "未找到 Node.js LTS 版本" }
+          $zipUrl = "https://nodejs.org/dist/$lts/node-$lts-win-x64.zip"
+          $zipPath = Join-Path $env:RUNNER_TEMP "node.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "node_ext"
+          Write-Host "Downloading Node.js $lts ..."
+          Invoke-WebRequest -Uri $zipUrl -OutFile $zipPath
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extract -Force
+          $nodeDir = Get-ChildItem $extract -Directory | Select-Object -First 1
+          Copy-Item (Join-Path $nodeDir.FullName "node.exe") (Join-Path $stage "node.exe") -Force
+          if (Test-Path (Join-Path $nodeDir.FullName "LICENSE")) {
+            Copy-Item (Join-Path $nodeDir.FullName "LICENSE") (Join-Path $stage "LICENSE-nodejs.txt") -Force
+          }
+
+      - name: Bundle portable FFmpeg (win64 essentials)
+        shell: pwsh
+        run: |
+          $stage = Join-Path $env:RUNNER_TEMP "stage\TelaUi"
+          $ffBin = Join-Path $stage "ffmpeg\bin"
+          New-Item -ItemType Directory -Path $ffBin -Force | Out-Null
+          $zipPath = Join-Path $env:RUNNER_TEMP "ffmpeg.zip"
+          $extract = Join-Path $env:RUNNER_TEMP "ffmpeg_ext"
+          Invoke-WebRequest -Uri "https://www.gyan.dev/ffmpeg/builds/ffmpeg-release-essentials.zip" -OutFile $zipPath
+          Expand-Archive -LiteralPath $zipPath -DestinationPath $extract -Force
+          $ffRoot = Get-ChildItem $extract -Directory | Select-Object -First 1
+          Copy-Item (Join-Path $ffRoot.FullName "bin\ffmpeg.exe") (Join-Path $ffBin "ffmpeg.exe") -Force
+          Copy-Item (Join-Path $ffRoot.FullName "bin\ffprobe.exe") (Join-Path $ffBin "ffprobe.exe") -Force
+          if (Test-Path (Join-Path $ffRoot.FullName "LICENSE")) {
+            Copy-Item (Join-Path $ffRoot.FullName "LICENSE") (Join-Path $stage "ffmpeg\LICENSE.txt") -Force
+          }
+
+      - name: Build Windows release archive
+        shell: pwsh
+        run: |
+          $tag = "${{ steps.ver.outputs.tag }}"
+          $stage = Join-Path $env:RUNNER_TEMP "stage\TelaUi"
+          $outDir = Join-Path $env:GITHUB_WORKSPACE "dist"
+          New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+          $zipFile = Join-Path $outDir "TelaUi-$tag-windows-x64.zip"
+          Compress-Archive -LiteralPath $stage -DestinationPath $zipFile -Force
+          Write-Host "Built $zipFile"
+
+      - name: Publish GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.ver.outputs.tag }}
+          name: TelaUi ${{ steps.ver.outputs.tag }}
+          generate_release_notes: true
+          files: dist/TelaUi-${{ steps.ver.outputs.tag }}-windows-x64.zip

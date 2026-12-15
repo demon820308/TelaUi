@@ -58,7 +58,7 @@
 start.bat
 ```
 
-启动后默认访问 `http://127.0.0.1:3000`。`tela` 与模型路径可在网页右上角「设置」中配置（持久化到 `.tela-web.json`），无需手动修改脚本。
+启动后默认访问 `http://127.0.0.1:8189`。`tela` 与模型路径可在网页右上角「设置」中配置（持久化到 `.tela-web.json`），无需手动修改脚本。
 
 ### 手动启动
 
@@ -82,7 +82,7 @@ node server.js
 | `TELA_WEB_TEMPLATES_FILE` | `./.templates.json` | 参数模板保存文件 |
 | `TELA_WEB_WORKFLOWS_DIR` | `./.yoyo/workflows` | 保存的工作流文件目录 |
 | `HOST` | `127.0.0.1` | 监听地址 |
-| `PORT` | `3000` | 监听端口 |
+| `PORT` | `8189` | 监听端口 |
 | `TELA_NO_BROWSER` | 未设置 | 设为任意值可禁止 `start.bat` 自动打开浏览器 |
 
 ---
