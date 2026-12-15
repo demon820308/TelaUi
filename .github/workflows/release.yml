@@ -49,6 +49,7 @@ jobs:
             /XD .git .github .yoyo .agents node_modules dist tela `
             /XF .draft.json .jobs.json .templates.json .templates.usage.json .tela-web.json .*.tmp.* pack.bat | Out-Null
           if ($LASTEXITCODE -ge 8) { throw "robocopy failed with exit code $LASTEXITCODE" }
+          $global:LASTEXITCODE = 0
 
       - name: Bundle portable Node.js (LTS win-x64)
         shell: pwsh
