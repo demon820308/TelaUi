@@ -5,11 +5,13 @@
 基于 [sfumato-ai/tela](https://github.com/sfumato-ai/tela) 的轻量级本地 Web 控制台。零第三方 Node.js 依赖，提供可视化参数配置、实时渲染监控、成片库与素材管理、RefMod 烘焙及模型量化工作流。
 
 > [!IMPORTANT]
-> ### 🎨 配套画布接入：**[Muse-YoYo-Canvas](https://github.com/demon820308/Muse-YoYo-Canvas)**
+> **🎨 配套创意画布接入：Muse-YoYo-Canvas**
 >
-> 本项目支持接入 **[Muse-YoYo-Canvas](https://github.com/demon820308/Muse-YoYo-Canvas)**，可将 TelaUi 的本地推理与视频/图像生成能力联动至可视化画布工作流中，实现更直观的节点式创作与多素材编排。
+> 将 TelaUi 的本地 **文生视频（`t2v`）/ 图生视频（`i2v`）/ 首尾帧 / 超分 / 静帧** 加速推理接入可视化节点画布工作流：
 >
-> 👉 **直达项目地址**：**<https://github.com/demon820308/Muse-YoYo-Canvas>**
+> [![直达 Muse-YoYo-Canvas 仓库](https://img.shields.io/badge/%F0%9F%91%89_%E7%9B%B4%E8%BE%BE_MUSE--YOYO--CANVAS_%E4%BB%93%E5%BA%93-DEMON820308%2FMUSE--YOYO--CANVAS-6366f1?style=for-the-badge&logo=github)](https://github.com/demon820308/Muse-YoYo-Canvas)
+>
+> **直达地址**：https://github.com/demon820308/Muse-YoYo-Canvas
 
 ![TelaUi 控制台界面](docs/screenshot.jpg)
 
