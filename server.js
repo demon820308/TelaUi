@@ -166,16 +166,24 @@ function serveFile(req, res, filePath, { download = false } = {}) {
 
   const ext = path.extname(filePath).toLowerCase();
   const type = MIME[ext] || 'application/octet-stream';
+  const etag = `W/"${st.size.toString(16)}-${Math.trunc(st.mtimeMs).toString(16)}"`;
+  const lastMod = st.mtime.toUTCString();
   const headers = {
     'Content-Type': type,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'no-cache',
+    ETag: etag,
+    'Last-Modified': lastMod,
   };
   if (download) {
     headers['Content-Disposition'] = `attachment; filename*=UTF-8''${encodeURIComponent(path.basename(filePath))}`;
   }
 
   const range = req.headers.range;
+  if (!range && !download && req.headers['if-none-match'] === etag) {
+    res.writeHead(304, { ETag: etag, 'Last-Modified': lastMod, 'Cache-Control': 'no-cache' });
+    return res.end();
+  }
   if (range) {
     const m = /bytes=(\d*)-(\d*)/.exec(range);
     if (m) {
@@ -2105,18 +2113,31 @@ const server = http.createServer(async (req, res) => {
       const saved = [];
       for (const f of files) {
         const safe = sanitizeFilename(f.filename);
-        const stamp = Date.now().toString(36) + '_' + Math.random().toString(36).slice(2, 6);
-        const finalName = `${stamp}_${safe}`;
-        const dest = safeJoin(cfg.UPLOAD_DIR, finalName);
+        const ext = path.extname(safe);
+        const stem = safe.slice(0, safe.length - ext.length) || 'upload';
+        let finalName = safe;
+        let dest = null;
+        for (let n = 1; ; n++) {
+          const candidate = n === 1 ? safe : `${stem}_${n}${ext}`;
+          const target = safeJoin(cfg.UPLOAD_DIR, candidate);
+          if (!target) break;
+          try {
+            fs.writeFileSync(target, f.data, { flag: 'wx' });
+            finalName = candidate;
+            dest = target;
+            break;
+          } catch (e) {
+            if (e.code !== 'EEXIST') throw e;
+          }
+        }
         if (!dest) continue;
-        fs.writeFileSync(dest, f.data);
-        const ext = path.extname(safe).toLowerCase();
+        const extLower = ext.toLowerCase();
         let kind = 'file';
-        if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) kind = 'image';
-        else if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) kind = 'video';
-        else if (['.wav', '.mp3', '.m4a', '.flac', '.ogg'].includes(ext)) kind = 'audio';
+        if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(extLower)) kind = 'image';
+        else if (['.mp4', '.webm', '.mov', '.mkv'].includes(extLower)) kind = 'video';
+        else if (['.wav', '.mp3', '.m4a', '.flac', '.ogg'].includes(extLower)) kind = 'audio';
         saved.push({
-          name: safe,
+          name: finalName,
           stored: finalName,
           path: dest.replace(/\\/g, '/'),
           url: '/uploads/' + encodeURIComponent(finalName),

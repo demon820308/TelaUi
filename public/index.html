@@ -336,6 +336,34 @@
     </div>
   </div>
 
+  <!-- 素材库选择弹层 -->
+  <div class="modal hidden" id="refLibModal">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box wide" role="dialog" aria-modal="true" aria-labelledby="refLibTitle">
+      <div class="modal-h">
+        <h3 id="refLibTitle">从素材库选择</h3>
+        <button type="button" class="btn ghost sm" data-close aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="reflib-bar">
+          <div class="uploads-filters" id="refLibFilter" role="tablist" aria-label="素材类型筛选">
+            <button type="button" class="uploads-pill active" data-rlf="all">全部</button>
+            <button type="button" class="uploads-pill" data-rlf="image">图片</button>
+            <button type="button" class="uploads-pill" data-rlf="video">视频</button>
+            <button type="button" class="uploads-pill" data-rlf="audio">音频</button>
+          </div>
+          <input type="search" id="refLibSearch" class="uploads-search" placeholder="搜索文件名…" autocomplete="off">
+        </div>
+        <div class="reflib-grid" id="refLibGrid"></div>
+      </div>
+      <div class="modal-f">
+        <span class="reflib-hint" id="refLibHint"></span>
+        <button type="button" class="btn ghost" id="refLibGoUploads">打开素材库</button>
+        <button type="button" class="btn primary" data-close>完成</button>
+      </div>
+    </div>
+  </div>
+
   <div class="drop-overlay hidden" id="globalDrop">
     <div class="drop-overlay-box">松开鼠标上传并加入参考素材</div>
   </div>

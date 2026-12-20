@@ -5,6 +5,8 @@ const S = {
   schema: null,
   form: {},
   refs: [],
+  refLibFilter: 'all',
+  refLibQuery: '',
   refmods: [],
   extends: [],
   loras: [],
@@ -987,7 +989,7 @@ function renderField(key, d, compact) {
         <div class="file-lib hidden" data-filelib-panel="${esc(key)}">
           ${libItems.map((it) => `
             <button type="button" class="file-lib-item" data-filepick-item="${esc(key)}" data-path="${esc(it.path)}" title="${esc(it.name)}">
-              ${it.kind === 'video' ? `<video src="${esc(it.url)}" muted preload="metadata"></video>` : `<img src="${esc(it.url)}" alt="" loading="lazy">`}
+              ${fileLibThumbHtml(it)}
               <span>${esc(it.name)}</span>
             </button>`).join('')}
         </div>` : '';
@@ -1067,6 +1069,12 @@ function refThumbHtml(r, cls) {
   return `<div class="${cls || 'ref-thumb-ph'}">${label}</div>`;
 }
 
+function fileLibThumbHtml(it) {
+  if (it.kind === 'video') return `<video src="${esc(it.url)}" muted preload="metadata"></video>`;
+  if (it.kind === 'image') return `<img src="${esc(it.url)}" alt="" loading="lazy">`;
+  return `<div class="file-lib-ph">${it.kind === 'audio' ? '音频' : '文件'}</div>`;
+}
+
 function renderRefsSection() {
   const rows = S.refs.map((r, i) => {
     const badge = refTag(r, i);
@@ -1089,6 +1097,11 @@ function renderRefsSection() {
       </div>`;
   }).join('');
 
+  const libItems = getFileLibraryItems('image,video,audio', 1);
+  const libBtn = libItems.length
+    ? `<button type="button" class="btn ghost sm file-lib-btn" data-reflib="1">素材库</button>`
+    : '';
+
   return `
     <div class="field">
       <label>参考图片、视频或音频 <span>Reference Media</span></label>
@@ -1097,6 +1110,7 @@ function renderRefsSection() {
         <div class="ref-pick" id="refDrop">
           <span class="btn-tag">选择文件</span>
           <span>${S.refs.length ? `已添加 ${S.refs.length} 个（可继续拖入）` : '点击或拖入图片 / 视频 / 音频'}</span>
+          ${libBtn}
         </div>
       </div>
     </div>`;
@@ -1529,6 +1543,8 @@ function bindFormEvents() {
     } else if (d.filepickItem) {
       S.form[d.filepickItem] = d.path || '';
       renderForm(); schedulePreview();
+    } else if (d.reflib) {
+      openRefLibModal();
     } else if (d.refmoddel != null) {
       S.refmods.splice(Number(d.refmoddel), 1);
       renderForm(); schedulePreview();
@@ -1602,7 +1618,10 @@ function bindFormEvents() {
 
   const drop = $('#refDrop');
   if (drop) {
-    drop.onclick = () => pickFiles(true);
+    drop.onclick = (e) => {
+      if (e.target.closest('[data-reflib]')) return;
+      pickFiles(true);
+    };
     drop.ondragover = (e) => { e.preventDefault(); drop.classList.add('over'); };
     drop.ondragleave = () => drop.classList.remove('over');
     drop.ondrop = async (e) => {
@@ -2787,20 +2806,64 @@ function resolveMediaPreview(val) {
   return { url: '', kind, name: norm.split('/').pop() || val };
 }
 
-function getFileLibraryItems(accept) {
+function getFileLibraryItems(accept, limit = 24) {
   const kinds = new Set(String(accept || 'image,video').split(',').map((s) => s.trim()).filter(Boolean));
   const outDir = S.schema && S.schema.config && S.schema.config.outputDir
     ? S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '') : '';
   const items = [];
   for (const u of (S.uploads || [])) {
-    if (u && kinds.has(u.kind)) items.push({ path: u.path, url: u.url || ('/uploads/' + encodeURIComponent(u.stored || u.name)), kind: u.kind, name: u.name });
+    if (u && kinds.has(u.kind)) items.push({ path: u.path, stored: u.stored || '', url: u.url || ('/uploads/' + encodeURIComponent(u.stored || u.name)), kind: u.kind, name: u.name });
   }
   if (outDir) {
     for (const o of (S.outputs || [])) {
       if (o && kinds.has(o.kind)) items.push({ path: outDir + '/' + o.name, url: o.url, kind: o.kind, name: o.name });
     }
   }
-  return items.slice(0, 24);
+  return Number.isFinite(limit) ? items.slice(0, limit) : items;
+}
+
+function getFilteredRefLibItems() {
+  const q = (S.refLibQuery || '').trim().toLowerCase();
+  const kind = S.refLibFilter || 'all';
+  return getFileLibraryItems('image,video,audio', Infinity).filter((it) => {
+    if (kind !== 'all' && it.kind !== kind) return false;
+    if (q && !String(it.name || '').toLowerCase().includes(q)) return false;
+    return true;
+  });
+}
+
+function renderRefLibModal() {
+  const filterWrap = $('#refLibFilter');
+  if (filterWrap) {
+    for (const btn of filterWrap.querySelectorAll('[data-rlf]')) {
+      btn.classList.toggle('active', btn.dataset.rlf === (S.refLibFilter || 'all'));
+    }
+  }
+  const items = getFilteredRefLibItems();
+  const picked = new Set(S.refs.map((r) => r && r.path).filter(Boolean));
+  const grid = $('#refLibGrid');
+  if (grid) {
+    grid.innerHTML = items.length
+      ? items.map((it, i) => `
+        <button type="button" class="reflib-card ${picked.has(it.path) ? 'is-picked' : ''}" data-rlpick="${i}" title="${esc(it.path)}">
+          <div class="reflib-media">
+            ${fileLibThumbHtml(it)}
+            <span class="reflib-kind">${esc(UPLOAD_KIND_LABEL[it.kind] || '文件')}</span>
+            ${picked.has(it.path) ? '<span class="reflib-badge">已选</span>' : ''}
+          </div>
+          <span class="reflib-name">${esc(it.name)}</span>
+        </button>`).join('')
+      : '<div class="reflib-empty">没有匹配的素材</div>';
+  }
+  const hint = $('#refLibHint');
+  if (hint) hint.textContent = S.refs.length ? `已添加 ${S.refs.length} 个参考素材` : '点击卡片加入参考素材';
+}
+
+function openRefLibModal() {
+  const inp = $('#refLibSearch');
+  if (inp) inp.value = S.refLibQuery || '';
+  renderRefLibModal();
+  $('#refLibModal').classList.remove('hidden');
 }
 
 function pickFileForField(key, accept) {
@@ -2956,12 +3019,12 @@ function renderUploads() {
   }).join('');
 }
 
-async function loadOutputs(silent) {
+async function loadOutputs(silent, force = false) {
   try {
     const r = await api('/api/outputs');
     const changed = fileListSig(r.files) !== fileListSig(S.outputs);
     S.outputs = r.files;
-    if (changed || !silent) renderGallery();
+    if (changed || !silent || force) renderGallery(Boolean(force));
     // 监控台空闲且尚未展示媒体时，默认展示最新一条成片（生成/排队中不覆盖实时预览）
     const curJob = S.monitorJobId ? S.jobs.get(S.monitorJobId) : null;
     const isBusy = curJob && (curJob.status === 'running' || curJob.status === 'queued');
@@ -2988,20 +3051,60 @@ function findJobForOutput(f) {
   return best;
 }
 
-function renderGallery() {
+function renderGallery(force = false) {
   $('#galleryEmpty').classList.toggle('hidden', S.outputs.length > 0);
   $('#galleryCount').textContent = S.outputs.length + ' 个文件';
   $('#cntGallery').textContent = S.outputs.length;
   $('#galleryPath').textContent = S.schema ? S.schema.config.outputDir : '';
-  $('#gallery').innerHTML = S.outputs.map((f, i) => {
-    const media = f.kind === 'video'
-      ? `<video src="${esc(f.url)}" muted preload="metadata" playsinline></video>`
-      : `<img src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy">`;
-    const reuseBtn = findJobForOutput(f)
-      ? `<button type="button" class="thumb-reuse" data-outreuse="${i}" title="复用该成片的生成参数">复用</button>`
-      : '';
-    return `<div class="thumb" data-out="${i}">${media}<span class="tag">${esc(f.kind === 'video' ? '视频' : '图片')}</span>${reuseBtn}</div>`;
-  }).join('');
+
+  const box = $('#gallery');
+  const existing = new Map();
+  if (force) {
+    box.innerHTML = '';
+  } else {
+    for (const el of Array.from(box.children)) {
+      if (el.dataset.outkey) existing.set(el.dataset.outkey, el);
+    }
+  }
+
+  S.outputs.forEach((f, i) => {
+    const key = `${f.name}|${f.size}|${f.mtime}|${f.kind}`;
+    let card = existing.get(key);
+    if (card) {
+      existing.delete(key);
+    } else {
+      card = document.createElement('div');
+      card.className = 'thumb';
+      card.dataset.outkey = key;
+      const media = f.kind === 'video'
+        ? `<video src="${esc(f.url)}" muted preload="metadata" playsinline></video>`
+        : `<img src="${esc(f.url)}" alt="${esc(f.name)}" loading="lazy">`;
+      card.innerHTML = `${media}<span class="tag">${esc(f.kind === 'video' ? '视频' : '图片')}</span>`;
+    }
+
+    const idxStr = String(i);
+    if (card.dataset.out !== idxStr) card.dataset.out = idxStr;
+
+    const hasJob = Boolean(findJobForOutput(f));
+    let reuseBtn = card.querySelector('.thumb-reuse');
+    if (hasJob) {
+      if (!reuseBtn) {
+        reuseBtn = document.createElement('button');
+        reuseBtn.type = 'button';
+        reuseBtn.className = 'thumb-reuse';
+        reuseBtn.title = '复用该成片的生成参数';
+        reuseBtn.textContent = '复用';
+        card.appendChild(reuseBtn);
+      }
+      if (reuseBtn.dataset.outreuse !== idxStr) reuseBtn.dataset.outreuse = idxStr;
+    } else if (reuseBtn) {
+      reuseBtn.remove();
+    }
+
+    if (box.children[i] !== card) box.insertBefore(card, box.children[i] || null);
+  });
+
+  for (const el of existing.values()) el.remove();
 }
 
 function fmtDateTime(t) {
@@ -3467,7 +3570,7 @@ function bindGlobal() {
   });
   $('#btnRefresh').addEventListener('click', () => refreshStatus(true));
   $('#btnRefreshModels').addEventListener('click', () => refreshStatus(true));
-  $('#btnRefreshGallery').addEventListener('click', () => loadOutputs());
+  $('#btnRefreshGallery').addEventListener('click', () => loadOutputs(false, true));
 
   $('#btnToggleCmd').addEventListener('click', () => {
     const pre = $('#cmdPreview');
@@ -3680,7 +3783,32 @@ function bindGlobal() {
       closeModal();
       closePreviewModal();
       $('#queueModal').classList.add('hidden');
+      $('#refLibModal').classList.add('hidden');
     }
+  });
+  $('#refLibFilter').addEventListener('click', (e) => {
+    const b = e.target.closest('[data-rlf]');
+    if (!b) return;
+    S.refLibFilter = b.dataset.rlf || 'all';
+    renderRefLibModal();
+  });
+  $('#refLibSearch').addEventListener('input', (e) => {
+    S.refLibQuery = e.target.value || '';
+    renderRefLibModal();
+  });
+  $('#refLibGrid').addEventListener('click', (e) => {
+    const card = e.target.closest('[data-rlpick]');
+    if (!card) return;
+    const it = getFilteredRefLibItems()[Number(card.dataset.rlpick)];
+    if (!it) return;
+    S.refs.push({ path: it.path, name: it.name, kind: it.kind, stored: it.stored || '', url: it.url || '', size: '', window: '' });
+    renderForm(); schedulePreview();
+    renderRefLibModal();
+    toast('已加入参考素材', 'ok');
+  });
+  $('#refLibGoUploads').addEventListener('click', () => {
+    $('#refLibModal').classList.add('hidden');
+    switchTab('uploads');
   });
   document.addEventListener('keydown', (e) => {
     if (e.key === 'Escape') {
@@ -3691,6 +3819,7 @@ function bindGlobal() {
       closeModal();
       closePreviewModal();
       $('#queueModal').classList.add('hidden');
+      $('#refLibModal').classList.add('hidden');
     }
     if ((e.ctrlKey || e.metaKey) && e.key === 'Enter') {
       if (!$('#btnSubmit').disabled) { e.preventDefault(); submitJob(); }
