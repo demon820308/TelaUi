@@ -372,6 +372,82 @@ function copyDirMerge(src, dest) {
   }
 }
 
+const CUSTOM_PATCH_ZIP = 'tela-custom-patch-cu134.zip';
+const CUSTOM_PATCH_URL = `https://github.com/demon820308/TelaUi/releases/latest/download/${CUSTOM_PATCH_ZIP}`;
+
+function isCu134OfficialHome(officialHome) {
+  if (!officialHome) return false;
+  const binDir = path.join(officialHome, 'bin');
+  return fs.existsSync(path.join(binDir, 'cublasLt64_13.dll'))
+    && fs.existsSync(path.join(binDir, 'cudart64_13.dll'));
+}
+
+function linkOrCopyFile(src, dst) {
+  try {
+    if (fs.existsSync(dst)) fs.unlinkSync(dst);
+    fs.linkSync(src, dst);
+  } catch (_) {
+    fs.copyFileSync(src, dst);
+  }
+}
+
+async function downloadArchiveTo(downloadUrl, zipName, zipPath) {
+  const targetUrl = withGithubMirror(downloadUrl);
+  let downloadedByCurl = false;
+  try {
+    const resp = targetUrl === downloadUrl
+      ? await fetchAllowlisted(targetUrl, 6, 15000)
+      : await fetch(targetUrl, { headers: { 'User-Agent': 'TelaUi-Setup/1.0' }, signal: AbortSignal.timeout(15000) });
+    if (!resp.ok || !resp.body) {
+      throw new Error(`下载失败: HTTP ${resp.status}`);
+    }
+    const total = Number(resp.headers.get('content-length') || 0);
+    installTask.totalBytes = total;
+    installTask.message = `正在下载 ${zipName}…`;
+
+    const ws = fs.createWriteStream(zipPath);
+    const reader = resp.body.getReader();
+    let received = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        received += value.byteLength;
+        ws.write(Buffer.from(value));
+        installTask.downloadedBytes = received;
+        if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
+      }
+    } finally {
+      await new Promise((res) => ws.end(res));
+    }
+  } catch (fetchErr) {
+    installTask.message = `直连受阻，尝试系统代理下载 ${zipName}…`;
+    try {
+      await downloadViaCurl(targetUrl, zipPath, 20);
+      downloadedByCurl = true;
+    } catch (curlErr) {
+      throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可设置 HTTPS_PROXY / TELA_GITHUB_MIRROR 或手动下载）`);
+    }
+  }
+  if (downloadedByCurl) installTask.progress = 85;
+}
+
+async function extractZipTo(zipPath, extractDir) {
+  fs.mkdirSync(extractDir, { recursive: true });
+  await new Promise((resolve, reject) => {
+    const ps = spawn('powershell', [
+      '-NoProfile',
+      '-NonInteractive',
+      '-Command',
+      `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
+    ], { windowsHide: true });
+    let err = '';
+    ps.stderr.on('data', (c) => { err += c; });
+    ps.on('error', reject);
+    ps.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `解压退出码 ${code}`))));
+  });
+}
+
 async function runOneClickInstall(targetHome, cudaVariant) {
   const variant = cudaVariant === 'cu128' ? 'cu128' : 'cu134';
   const zipName = `tela-windows-x86_64-${variant}.zip`;
@@ -391,62 +467,13 @@ async function runOneClickInstall(targetHome, cudaVariant) {
   };
 
   try {
-    const targetUrl = withGithubMirror(downloadUrl);
-    let downloadedByCurl = false;
-    try {
-      const resp = targetUrl === downloadUrl
-        ? await fetchAllowlisted(targetUrl, 6, 15000)
-        : await fetch(targetUrl, { headers: { 'User-Agent': 'TelaUi-Setup/1.0' }, signal: AbortSignal.timeout(15000) });
-      if (!resp.ok || !resp.body) {
-        throw new Error(`下载失败: HTTP ${resp.status}`);
-      }
-      const total = Number(resp.headers.get('content-length') || 0);
-      installTask.totalBytes = total;
-      installTask.message = `正在下载 ${zipName}…`;
-
-      const ws = fs.createWriteStream(zipPath);
-      const reader = resp.body.getReader();
-      let received = 0;
-      try {
-        while (true) {
-          const { done, value } = await reader.read();
-          if (done) break;
-          received += value.byteLength;
-          ws.write(Buffer.from(value));
-          installTask.downloadedBytes = received;
-          if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
-        }
-      } finally {
-        await new Promise((res) => ws.end(res));
-      }
-    } catch (fetchErr) {
-      installTask.message = `直连受阻，尝试系统代理下载 ${zipName}…`;
-      try {
-        await downloadViaCurl(targetUrl, zipPath, 20);
-        downloadedByCurl = true;
-      } catch (curlErr) {
-        throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可设置 HTTPS_PROXY / TELA_GITHUB_MIRROR 或手动下载）`);
-      }
-    }
-    if (downloadedByCurl) installTask.progress = 85;
+    await downloadArchiveTo(downloadUrl, zipName, zipPath);
 
     installTask.state = 'extracting';
     installTask.progress = 88;
     installTask.message = '正在解压 tela.exe…';
 
-    fs.mkdirSync(extractDir, { recursive: true });
-    await new Promise((resolve, reject) => {
-      const ps = spawn('powershell', [
-        '-NoProfile',
-        '-NonInteractive',
-        '-Command',
-        `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-      ], { windowsHide: true });
-      let err = '';
-      ps.stderr.on('data', (c) => { err += c; });
-      ps.on('error', reject);
-      ps.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `解压退出码 ${code}`))));
-    });
+    await extractZipTo(zipPath, extractDir);
 
     const exeFound = findFileRecursive(extractDir, 'tela.exe');
     if (!exeFound) throw new Error('压缩包中未找到 tela.exe');
@@ -476,6 +503,75 @@ async function runOneClickInstall(targetHome, cudaVariant) {
     installTask.state = 'done';
     installTask.progress = 100;
     installTask.message = `安装完成：${path.join(binDir, 'tela.exe')}`;
+  } catch (e) {
+    installTask.state = 'error';
+    installTask.error = e.message || String(e);
+    installTask.message = `安装失败：${installTask.error}`;
+  } finally {
+    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
+  }
+}
+
+async function runCustomPatchInstall(officialHome, customTargetDir) {
+  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tela-custom-patch-'));
+  const zipPath = path.join(tmpRoot, CUSTOM_PATCH_ZIP);
+  const extractDir = path.join(tmpRoot, 'extracted');
+
+  installTask = {
+    state: 'downloading',
+    progress: 0,
+    downloadedBytes: 0,
+    totalBytes: 0,
+    message: `正在连接 TelaUi Releases (${CUSTOM_PATCH_ZIP})…`,
+    targetDir: customTargetDir,
+    error: null,
+  };
+
+  try {
+    if (!isCu134OfficialHome(officialHome)) {
+      throw new Error('当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
+    }
+    await downloadArchiveTo(CUSTOM_PATCH_URL, CUSTOM_PATCH_ZIP, zipPath);
+
+    installTask.state = 'extracting';
+    installTask.progress = 88;
+    installTask.message = '正在解压并关联 CUDA 13.4 依赖…';
+
+    await extractZipTo(zipPath, extractDir);
+
+    const exeFound = findFileRecursive(extractDir, 'tela.exe');
+    if (!exeFound) throw new Error('补丁包中未找到 tela.exe');
+
+    const officialBin = path.join(officialHome, 'bin');
+    const customBin = path.join(customTargetDir, 'bin');
+    fs.mkdirSync(customBin, { recursive: true });
+    if (jobs.resident && jobs.resident.proc) {
+      await jobs.stopResident();
+    }
+
+    const patchDir = path.dirname(exeFound);
+    const patchNames = new Set(fs.readdirSync(patchDir).map((n) => n.toLowerCase()));
+    copyDirMerge(patchDir, customBin);
+
+    // 复用官方 bin 中的 CUDA/ffmpeg DLL（硬链接优先，跨盘回退复制）
+    for (const name of fs.readdirSync(officialBin)) {
+      if (!name.toLowerCase().endsWith('.dll') || patchNames.has(name.toLowerCase())) continue;
+      linkOrCopyFile(path.join(officialBin, name), path.join(customBin, name));
+    }
+    for (const sub of ['assets', 'presets']) {
+      const src = path.join(officialHome, sub);
+      const dst = path.join(customTargetDir, sub);
+      if (fs.existsSync(src) && !fs.existsSync(dst)) copyDirMerge(src, dst);
+    }
+
+    const customTelaBin = path.join(customBin, 'tela.exe');
+    cfg.saveUserConfig({ customTelaBin, activeCore: 'custom' });
+    capCache = null;
+    statusCache = { at: 0, data: null };
+
+    installTask.state = 'done';
+    installTask.progress = 100;
+    installTask.message = `自定义核心安装完成：${customTelaBin}`;
   } catch (e) {
     installTask.state = 'error';
     installTask.error = e.message || String(e);
@@ -1667,9 +1763,17 @@ async function runSetupCheck() {
       detectedModelsDirs.push({ path: norm, hasModels: hasCheckpointFiles(norm) });
     }
   }
+  const officialBinExists = homeExists && fs.existsSync(paths.officialTelaBin);
+  const customBinExists = !!(paths.customTelaBin && fs.existsSync(paths.customTelaBin));
   return {
     telaHome: paths.telaHome,
     telaBin: paths.telaBin,
+    officialTelaBin: paths.officialTelaBin,
+    customTelaBin: paths.customTelaBin,
+    activeCore: paths.activeCore,
+    officialBinExists,
+    customBinExists,
+    officialIsCu134: isCu134OfficialHome(paths.telaHome),
     modelsDir: paths.modelsDir,
     outputDir: paths.outputDir,
     uploadDir: paths.uploadDir,
@@ -1739,12 +1843,16 @@ async function getStatus(force) {
     }
   }
   const assets = scanLocalAssets(r.ok ? r.data : null);
+  const curPaths = cfg.resolvePaths();
   const configInfo = {
-    telaHome: cfg.TELA_HOME,
-    telaBin: cfg.TELA_BIN,
-    modelsDir: cfg.TELA_MODELS_ENV,
-    outputDir: cfg.OUTPUT_DIR,
-    uploadDir: cfg.UPLOAD_DIR,
+    telaHome: curPaths.telaHome,
+    telaBin: curPaths.telaBin,
+    officialTelaBin: curPaths.officialTelaBin,
+    customTelaBin: curPaths.customTelaBin,
+    activeCore: curPaths.activeCore,
+    modelsDir: curPaths.modelsDir,
+    outputDir: curPaths.outputDir,
+    uploadDir: curPaths.uploadDir,
   };
   const payload = r.ok
     ? { ...r, assets, capabilities, config: configInfo }
@@ -1979,6 +2087,27 @@ const server = http.createServer(async (req, res) => {
       runOneClickInstall(targetHome, cudaVariant);
       return sendJson(res, 200, { ok: true, install: installTask });
     }
+    if (pathname === '/api/setup/install-custom' && method === 'POST') {
+      const ct = String(req.headers['content-type'] || '');
+      if (!ct.includes('application/json')) {
+        return sendErr(res, 415, 'Content-Type 必须为 application/json');
+      }
+      if (installTask.state === 'downloading' || installTask.state === 'extracting') {
+        return sendErr(res, 409, '已有安装任务正在进行中');
+      }
+      const curPaths = cfg.resolvePaths();
+      if (!isCu134OfficialHome(curPaths.telaHome)) {
+        return sendErr(res, 400, '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
+      }
+      const customBin = curPaths.customTelaBin;
+      const customTargetDir = customBin
+        && path.basename(customBin).toLowerCase() === 'tela.exe'
+        && path.basename(path.dirname(customBin)).toLowerCase() === 'bin'
+        ? path.dirname(path.dirname(customBin))
+        : `${curPaths.telaHome.replace(/[\\/]+$/, '')}-custom`;
+      runCustomPatchInstall(curPaths.telaHome, customTargetDir);
+      return sendJson(res, 200, { ok: true, install: installTask });
+    }
     if (pathname === '/api/setup/config' && method === 'POST') {
       const ct = String(req.headers['content-type'] || '');
       if (!ct.includes('application/json')) {
@@ -1988,15 +2117,31 @@ const server = http.createServer(async (req, res) => {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return sendErr(res, 400, '配置必须是 JSON 对象');
       }
-      for (const k of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir']) {
+      for (const k of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir', 'customTelaBin']) {
         if (body[k] !== undefined && (typeof body[k] !== 'string' || body[k].includes('\0'))) {
           return sendErr(res, 400, `无效的路径字段: ${k}`);
         }
       }
+      if (body.activeCore !== undefined && body.activeCore !== 'official' && body.activeCore !== 'custom') {
+        return sendErr(res, 400, 'activeCore 必须是 official 或 custom');
+      }
       if (body.modelsDir && body.modelsDir.trim() && !fs.existsSync(body.modelsDir.trim())) {
         return sendErr(res, 400, `指定的模型目录不存在：${body.modelsDir.trim()}`);
       }
+      const prevPaths = cfg.resolvePaths();
+      const nextCustomBin = body.customTelaBin !== undefined ? cfg.cleanPath(body.customTelaBin) : prevPaths.customTelaBin;
+      const nextCore = body.activeCore !== undefined ? body.activeCore : prevPaths.activeCore;
+      if (nextCustomBin && !fs.existsSync(nextCustomBin)) {
+        return sendErr(res, 400, `指定的自定义核心文件不存在：${nextCustomBin}`);
+      }
+      if (nextCore === 'custom' && !nextCustomBin) {
+        return sendErr(res, 400, '切换到自定义核心前，请先填写自定义 tela.exe 路径');
+      }
       cfg.saveUserConfig(body);
+      const nextPaths = cfg.resolvePaths();
+      if (nextPaths.telaBin !== prevPaths.telaBin) {
+        try { await jobs.stopResident(); } catch (_) { /* 切换核心时停旧常驻失败忽略 */ }
+      }
       capCache = null;
       statusCache = { at: 0, data: null };
       const st = await getStatus(true);

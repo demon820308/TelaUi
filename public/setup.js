@@ -6,8 +6,48 @@
 
   let dismissedOnce = false;
   let lastStatus = null;
+  let lastCheck = null;
+  let customBinDraft = '';
   let modalEl = null;
   let installTimer = null;
+
+  function syncCorePathUI(el) {
+    const isCustom = el.querySelector('#setupActiveCore').value === 'custom';
+    const label = el.querySelector('#lblCoreBinPath');
+    const inp = el.querySelector('#setupCustomTelaBin');
+    const badge = el.querySelector('#srcCustomTelaBin');
+    const coreBadge = el.querySelector('#badgeActiveCore');
+    const c = lastCheck || {};
+    if (coreBadge) coreBadge.innerHTML = `<span class="setup-src cfg">${isCustom ? '自定义' : '默认'}</span>`;
+    if (isCustom) {
+      if (label) label.textContent = '自定义核心路径 (tela.exe)';
+      inp.readOnly = false;
+      inp.value = customBinDraft;
+      badge.innerHTML = c.customTelaBin
+        ? `<span class="setup-src ${c.customBinExists ? 'cfg' : ''}">${c.customBinExists ? '已找到' : '不存在'}</span>`
+        : srcBadge((c.sources || {}).customTelaBin);
+    } else {
+      if (label) label.textContent = '官方核心路径 (tela.exe)';
+      inp.readOnly = true;
+      inp.value = c.officialTelaBin || '';
+      badge.innerHTML = c.officialTelaBin
+        ? `<span class="setup-src ${c.officialBinExists ? 'cfg' : ''}">${c.officialBinExists ? '已找到' : '不存在'}</span>`
+        : '';
+    }
+    const patchRow = el.querySelector('#setupCustomPatchRow');
+    const patchBtn = el.querySelector('#btnSetupInstallCustom');
+    const patchHint = el.querySelector('#setupCustomPatchHint');
+    if (patchRow) {
+      patchRow.classList.toggle('hidden', !isCustom);
+      const supported = !!c.officialIsCu134;
+      if (patchBtn) patchBtn.disabled = !supported;
+      if (patchHint) {
+        patchHint.textContent = supported
+          ? (c.customBinExists ? '已检测到自定义核心，点击可重新下载覆盖补丁（仅 CUDA 13.4）。' : '下载约 41 MB 补丁包并自动复用官方 CUDA 13.4 依赖。')
+          : '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。';
+      }
+    }
+  }
 
   function esc(s) {
     return String(s ?? '').replace(/[&<>"']/g, (c) => (
@@ -53,6 +93,29 @@
               <span class="setup-hint" id="setupConfigFileHint"></span>
             </div>
             <div class="setup-grid2">
+              <div class="setup-field">
+                <div class="setup-label-row">
+                  <label class="setup-label" for="setupActiveCore">推理核心切换</label>
+                  <span id="badgeActiveCore"></span>
+                </div>
+                <select id="setupActiveCore" class="setup-select" style="width:100%">
+                  <option value="official">默认核心（官方预编译）</option>
+                  <option value="custom">自定义核心（源码编译）</option>
+                </select>
+              </div>
+              <div class="setup-field">
+                <div class="setup-label-row">
+                  <label class="setup-label" id="lblCoreBinPath" for="setupCustomTelaBin">自定义核心路径 (tela.exe)</label>
+                  <span id="srcCustomTelaBin"></span>
+                </div>
+                <input type="text" id="setupCustomTelaBin" class="setup-input" placeholder="例如 K:\\tela-custom\\bin\\tela.exe">
+              </div>
+            </div>
+            <div class="setup-install-row hidden" id="setupCustomPatchRow" style="margin-top:6px">
+              <button type="button" class="btn sm" id="btnSetupInstallCustom">一键安装自定义补丁 (CUDA 13.4)</button>
+              <span class="setup-hint" id="setupCustomPatchHint"></span>
+            </div>
+            <div class="setup-grid2" style="margin-top:8px">
               <div class="setup-field">
                 <div class="setup-label-row">
                   <label class="setup-label" for="setupTelaHome">Tela 主目录 (TELA_HOME)</label>
@@ -135,9 +198,14 @@
       }
     });
 
+    modalEl.querySelector('#setupActiveCore').addEventListener('change', () => syncCorePathUI(modalEl));
+    modalEl.querySelector('#setupCustomTelaBin').addEventListener('input', (e) => {
+      if (modalEl.querySelector('#setupActiveCore').value === 'custom') customBinDraft = e.target.value;
+    });
     modalEl.querySelector('#btnSetupRecheck').addEventListener('click', () => runCheckAndRefresh());
     modalEl.querySelector('#btnSetupSave').addEventListener('click', () => saveConfig());
     modalEl.querySelector('#btnSetupOneClick').addEventListener('click', () => startOneClickInstall());
+    modalEl.querySelector('#btnSetupInstallCustom').addEventListener('click', () => startCustomPatchInstall());
     return modalEl;
   }
 
@@ -178,6 +246,11 @@
     el.querySelector('#setupOutputDir').value = check.outputDir || cfgInfo.outputDir || '';
     el.querySelector('#setupUploadsDir').value = check.uploadDir || cfgInfo.uploadDir || '';
 
+    lastCheck = check;
+    customBinDraft = check.customTelaBin ?? cfgInfo.customTelaBin ?? '';
+    el.querySelector('#setupActiveCore').value = (check.activeCore || cfgInfo.activeCore) === 'custom' ? 'custom' : 'official';
+    syncCorePathUI(el);
+
     const srcs = check.sources || {};
     el.querySelector('#srcTelaHome').innerHTML = srcBadge(srcs.telaHome);
     el.querySelector('#srcModelsDir').innerHTML = srcBadge(srcs.modelsDir);
@@ -209,8 +282,9 @@
       : res.state === 'error' ? `异常 (${res.error || '?'})`
       : '未启动';
 
+    const coreTag = (check.activeCore || cfgInfo.activeCore) === 'custom' ? ' · 自定义核心' : ' · 默认核心';
     const items = [
-      { ok: check.binExists, label: 'Tela 程序', val: check.binExists ? (ver ? `已就绪 ${ver}` : 'tela.exe 已就绪') : `缺失 (${check.telaBin || '?'})` },
+      { ok: check.binExists, label: 'Tela 程序', val: check.binExists ? ((ver ? `已就绪 ${ver}` : 'tela.exe 已就绪') + coreTag) : `缺失 (${check.telaBin || '?'})` },
       { ok: (check.gpu && check.gpu.ok) || !!gpuData.ok, label: 'GPU 算力', val: gpuText },
       { ok: vramFree != null || (check.gpu && check.gpu.ok), label: '显存 / 内存', val: memText },
       { ok: check.ffmpeg && check.ffprobe, label: '媒体工具', val: (check.ffmpeg && check.ffprobe) ? 'ffmpeg ✓ · ffprobe ✓' : 'PATH 中缺失' },
@@ -304,10 +378,12 @@
       const modelsDir = el.querySelector('#setupModelsDir').value.trim();
       const outputDir = el.querySelector('#setupOutputDir').value.trim();
       const uploadsDir = el.querySelector('#setupUploadsDir').value.trim();
+      const activeCore = el.querySelector('#setupActiveCore').value;
+      const customTelaBin = (activeCore === 'custom' ? el.querySelector('#setupCustomTelaBin').value : customBinDraft).trim();
       const resp = await fetch('/api/setup/config', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telaHome, modelsDir, outputDir, uploadsDir }),
+        body: JSON.stringify({ telaHome, modelsDir, outputDir, uploadsDir, activeCore, customTelaBin }),
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -349,6 +425,30 @@
     }
   }
 
+  async function startCustomPatchInstall() {
+    const el = ensureModal();
+    const errEl = el.querySelector('#setupSaveErr');
+    const btn = el.querySelector('#btnSetupInstallCustom');
+    const progWrap = el.querySelector('#setupProgWrap');
+    errEl.classList.add('hidden');
+    btn.disabled = true;
+    progWrap.classList.remove('hidden');
+    try {
+      const resp = await fetch('/api/setup/install-custom', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: '{}',
+      });
+      const data = await resp.json();
+      if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
+      pollInstallProgress();
+    } catch (e) {
+      btn.disabled = !(lastCheck && lastCheck.officialIsCu134);
+      errEl.textContent = e.message || '启动自定义补丁安装失败';
+      errEl.classList.remove('hidden');
+    }
+  }
+
   function pollInstallProgress() {
     if (installTimer) clearInterval(installTimer);
     installTimer = setInterval(async () => {
@@ -361,6 +461,7 @@
         const fill = el.querySelector('#setupProgFill');
         const txt = el.querySelector('#setupProgText');
         const btn = el.querySelector('#btnSetupOneClick');
+        const patchBtn = el.querySelector('#btnSetupInstallCustom');
         const progWrap = el.querySelector('#setupProgWrap');
         progWrap.classList.remove('hidden');
         fill.style.width = `${t.progress || 0}%`;
@@ -372,8 +473,9 @@
           clearInterval(installTimer);
           installTimer = null;
           btn.disabled = false;
+          if (patchBtn) patchBtn.disabled = !(lastCheck && lastCheck.officialIsCu134);
           if (t.state === 'done') {
-            if (typeof window.toast === 'function') window.toast('Tela 安装完成', 'ok');
+            if (typeof window.toast === 'function') window.toast(t.message || 'Tela 安装完成', 'ok');
             await runCheckAndRefresh();
           } else if (t.state === 'error') {
             const errEl = el.querySelector('#setupSaveErr');
