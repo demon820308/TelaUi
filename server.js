@@ -267,21 +267,58 @@ async function fetchAllowlisted(rawUrl, maxRedirects = 6, timeoutMs = 0) {
   throw new Error('下载重定向次数过多');
 }
 
-function withGithubMirror(rawUrl) {
-  const mirror = String(process.env.TELA_GITHUB_MIRROR || '').trim().replace(/\/+$/, '');
+const GITHUB_MIRRORS = new Set([
+  '',
+  'https://ghfast.top',
+  'https://gh-proxy.com',
+  'https://ghproxy.net',
+]);
+
+function normalizeMirror(raw) {
+  if (raw === undefined || raw === null) return undefined;
+  const v = String(raw).trim().replace(/\/+$/, '');
+  return GITHUB_MIRRORS.has(v) ? v : null;
+}
+
+function withGithubMirror(rawUrl, mirrorOverride) {
+  const mirror = mirrorOverride !== undefined
+    ? mirrorOverride
+    : String(process.env.TELA_GITHUB_MIRROR || '').trim().replace(/\/+$/, '');
   return mirror && rawUrl.startsWith('https://github.com/') ? `${mirror}/${rawUrl}` : rawUrl;
 }
 
-function downloadViaCurl(url, destPath, timeoutSec = 20) {
+function downloadViaCurl(url, destPath, timeoutSec = 20, onProgress) {
   return new Promise((resolve, reject) => {
     const p = spawn('curl.exe', [
-      '-sSL', '--fail', '--connect-timeout', String(timeoutSec),
+      '-L', '--fail', '--progress-bar', '--connect-timeout', String(timeoutSec),
       '-A', 'TelaUi-Setup/1.0', '-o', destPath, url,
     ], { windowsHide: true });
-    let err = '';
-    p.stderr.on('data', (c) => { err += c; });
-    p.on('error', reject);
-    p.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `curl 退出码 ${code}`))));
+    let errTail = '';
+    const poll = onProgress ? setInterval(() => {
+      try {
+        const size = fs.statSync(destPath).size;
+        onProgress(null, size);
+      } catch (_) {}
+    }, 500) : null;
+    const stopPoll = () => { if (poll) clearInterval(poll); };
+    p.stderr.on('data', (c) => {
+      const text = String(c);
+      if (onProgress) {
+        const matches = text.match(/(\d+(?:\.\d+)?)%/g);
+        if (matches && matches.length) {
+          const pct = parseFloat(matches[matches.length - 1]);
+          if (Number.isFinite(pct)) onProgress(pct, null);
+        }
+      }
+      errTail = (errTail + text).slice(-600);
+    });
+    p.on('error', (e) => { stopPoll(); reject(e); });
+    p.on('close', (code) => {
+      stopPoll();
+      if (code === 0) return resolve();
+      const cleanErr = errTail.replace(/[#=\s\r]+/g, ' ').trim();
+      reject(new Error(cleanErr || `curl 退出码 ${code}`));
+    });
   });
 }
 
@@ -391,11 +428,15 @@ function linkOrCopyFile(src, dst) {
   }
 }
 
-async function downloadArchiveTo(downloadUrl, zipName, zipPath) {
-  const targetUrl = withGithubMirror(downloadUrl);
+async function downloadArchiveTo(downloadUrl, zipName, zipPath, mirrorOverride) {
+  const targetUrl = withGithubMirror(downloadUrl, mirrorOverride);
+  const viaMirror = targetUrl !== downloadUrl ? new URL(targetUrl).host : '';
+  const srcLabel = viaMirror ? `通过 ${viaMirror} ` : '';
   let downloadedByCurl = false;
+  installTask.progress = Math.max(installTask.progress || 0, 5);
+  installTask.message = `正在连接 ${viaMirror || 'GitHub Releases'} (${zipName})…`;
   try {
-    const resp = targetUrl === downloadUrl
+    const resp = !viaMirror
       ? await fetchAllowlisted(targetUrl, 6, 15000)
       : await fetch(targetUrl, { headers: { 'User-Agent': 'TelaUi-Setup/1.0' }, signal: AbortSignal.timeout(15000) });
     if (!resp.ok || !resp.body) {
@@ -403,7 +444,7 @@ async function downloadArchiveTo(downloadUrl, zipName, zipPath) {
     }
     const total = Number(resp.headers.get('content-length') || 0);
     installTask.totalBytes = total;
-    installTask.message = `正在下载 ${zipName}…`;
+    installTask.message = `正在${srcLabel}下载 ${zipName}…`;
 
     const ws = fs.createWriteStream(zipPath);
     const reader = resp.body.getReader();
@@ -415,18 +456,25 @@ async function downloadArchiveTo(downloadUrl, zipName, zipPath) {
         received += value.byteLength;
         ws.write(Buffer.from(value));
         installTask.downloadedBytes = received;
-        if (total > 0) installTask.progress = Math.min(85, Math.round((received / total) * 85));
+        if (total > 0) installTask.progress = Math.max(5, Math.min(85, Math.round(5 + (received / total) * 80)));
       }
     } finally {
       await new Promise((res) => ws.end(res));
     }
   } catch (fetchErr) {
-    installTask.message = `直连受阻，尝试系统代理下载 ${zipName}…`;
+    installTask.message = `${viaMirror ? `${viaMirror} 连接受阻` : '直连受阻'}，尝试系统代理${srcLabel}下载 ${zipName}…`;
+    installTask.progress = Math.max(installTask.progress || 0, 8);
     try {
-      await downloadViaCurl(targetUrl, zipPath, 20);
+      await downloadViaCurl(targetUrl, zipPath, 20, (pct, size) => {
+        if (size != null && size >= 0) installTask.downloadedBytes = size;
+        if (pct != null) {
+          installTask.progress = Math.max(8, Math.min(85, Math.round(8 + (pct / 100) * 77)));
+          installTask.message = `正在通过系统代理${srcLabel}下载 ${zipName}…`;
+        }
+      });
       downloadedByCurl = true;
     } catch (curlErr) {
-      throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可设置 HTTPS_PROXY / TELA_GITHUB_MIRROR 或手动下载）`);
+      throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可切换国内镜像线路、设置 HTTPS_PROXY 或手动下载）`);
     }
   }
   if (downloadedByCurl) installTask.progress = 85;
@@ -448,7 +496,7 @@ async function extractZipTo(zipPath, extractDir) {
   });
 }
 
-async function runOneClickInstall(targetHome, cudaVariant) {
+async function runOneClickInstall(targetHome, cudaVariant, mirrorOverride) {
   const variant = cudaVariant === 'cu128' ? 'cu128' : 'cu134';
   const zipName = `tela-windows-x86_64-${variant}.zip`;
   const downloadUrl = `https://github.com/sfumato-ai/tela/releases/latest/download/${zipName}`;
@@ -458,16 +506,16 @@ async function runOneClickInstall(targetHome, cudaVariant) {
 
   installTask = {
     state: 'downloading',
-    progress: 0,
+    progress: 2,
     downloadedBytes: 0,
     totalBytes: 0,
-    message: `正在连接 GitHub Releases (${zipName})…`,
+    message: `准备下载 (${zipName})…`,
     targetDir: targetHome,
     error: null,
   };
 
   try {
-    await downloadArchiveTo(downloadUrl, zipName, zipPath);
+    await downloadArchiveTo(downloadUrl, zipName, zipPath, mirrorOverride);
 
     installTask.state = 'extracting';
     installTask.progress = 88;
@@ -480,10 +528,14 @@ async function runOneClickInstall(targetHome, cudaVariant) {
 
     const binDir = path.join(targetHome, 'bin');
     fs.mkdirSync(binDir, { recursive: true });
+    installTask.progress = 92;
+    installTask.message = '正在停止旧的常驻服务…';
     // Windows 下若常驻进程占用了旧 tela.exe，先停止再覆盖
     if (jobs.resident && jobs.resident.proc) {
       await jobs.stopResident();
     }
+    installTask.progress = 95;
+    installTask.message = '正在复制程序与运行库…';
     // v0.5.24+ Windows 包随 tela.exe 附带共享 DLL（如 codec_gazer），整目录合并复制
     const exeDir = path.dirname(exeFound);
     if (path.basename(exeDir).toLowerCase() === 'bin') {
@@ -496,6 +548,8 @@ async function runOneClickInstall(targetHome, cudaVariant) {
       copyDirMerge(path.dirname(presetsSrc), path.join(targetHome, 'presets'));
     }
 
+    installTask.progress = 98;
+    installTask.message = '正在更新配置…';
     cfg.saveUserConfig({ telaHome: targetHome });
     capCache = null;
     statusCache = { at: 0, data: null };
@@ -512,17 +566,17 @@ async function runOneClickInstall(targetHome, cudaVariant) {
   }
 }
 
-async function runCustomPatchInstall(officialHome, customTargetDir) {
+async function runCustomPatchInstall(officialHome, customTargetDir, mirrorOverride) {
   const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tela-custom-patch-'));
   const zipPath = path.join(tmpRoot, CUSTOM_PATCH_ZIP);
   const extractDir = path.join(tmpRoot, 'extracted');
 
   installTask = {
     state: 'downloading',
-    progress: 0,
+    progress: 2,
     downloadedBytes: 0,
     totalBytes: 0,
-    message: `正在连接 TelaUi Releases (${CUSTOM_PATCH_ZIP})…`,
+    message: '正在检查官方 CUDA 13.4 环境…',
     targetDir: customTargetDir,
     error: null,
   };
@@ -531,11 +585,11 @@ async function runCustomPatchInstall(officialHome, customTargetDir) {
     if (!isCu134OfficialHome(officialHome)) {
       throw new Error('当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
     }
-    await downloadArchiveTo(CUSTOM_PATCH_URL, CUSTOM_PATCH_ZIP, zipPath);
+    await downloadArchiveTo(CUSTOM_PATCH_URL, CUSTOM_PATCH_ZIP, zipPath, mirrorOverride);
 
     installTask.state = 'extracting';
     installTask.progress = 88;
-    installTask.message = '正在解压并关联 CUDA 13.4 依赖…';
+    installTask.message = '正在解压补丁包…';
 
     await extractZipTo(zipPath, extractDir);
 
@@ -545,19 +599,27 @@ async function runCustomPatchInstall(officialHome, customTargetDir) {
     const officialBin = path.join(officialHome, 'bin');
     const customBin = path.join(customTargetDir, 'bin');
     fs.mkdirSync(customBin, { recursive: true });
+    installTask.progress = 92;
+    installTask.message = '正在停止旧的常驻服务…';
     if (jobs.resident && jobs.resident.proc) {
       await jobs.stopResident();
     }
 
+    installTask.progress = 94;
+    installTask.message = '正在写入补丁文件 (tela.exe / tela.dll / tela_w4a4.dll)…';
     const patchDir = path.dirname(exeFound);
     const patchNames = new Set(fs.readdirSync(patchDir).map((n) => n.toLowerCase()));
     copyDirMerge(patchDir, customBin);
 
+    installTask.progress = 96;
+    installTask.message = '正在关联 CUDA 13.4 与依赖 DLL（硬链接/复制）…';
     // 复用官方 bin 中的 CUDA/ffmpeg DLL（硬链接优先，跨盘回退复制）
     for (const name of fs.readdirSync(officialBin)) {
       if (!name.toLowerCase().endsWith('.dll') || patchNames.has(name.toLowerCase())) continue;
       linkOrCopyFile(path.join(officialBin, name), path.join(customBin, name));
     }
+    installTask.progress = 98;
+    installTask.message = '正在同步资源目录并更新配置…';
     for (const sub of ['assets', 'presets']) {
       const src = path.join(officialHome, sub);
       const dst = path.join(customTargetDir, sub);
@@ -2084,7 +2146,9 @@ const server = http.createServer(async (req, res) => {
       if (rawHome.includes('\0')) return sendErr(res, 400, '无效的目录路径');
       const targetHome = rawHome || cfg.TELA_HOME;
       const cudaVariant = body.cudaVariant === 'cu128' ? 'cu128' : 'cu134';
-      runOneClickInstall(targetHome, cudaVariant);
+      const mirror = normalizeMirror(body.mirror);
+      if (mirror === null) return sendErr(res, 400, '无效的下载线路');
+      runOneClickInstall(targetHome, cudaVariant, mirror);
       return sendJson(res, 200, { ok: true, install: installTask });
     }
     if (pathname === '/api/setup/install-custom' && method === 'POST') {
@@ -2095,6 +2159,12 @@ const server = http.createServer(async (req, res) => {
       if (installTask.state === 'downloading' || installTask.state === 'extracting') {
         return sendErr(res, 409, '已有安装任务正在进行中');
       }
+      const body = await readJson(req, 64 * 1024);
+      if (!body || typeof body !== 'object' || Array.isArray(body)) {
+        return sendErr(res, 400, '请求体必须是 JSON 对象');
+      }
+      const mirror = normalizeMirror(body.mirror);
+      if (mirror === null) return sendErr(res, 400, '无效的下载线路');
       const curPaths = cfg.resolvePaths();
       if (!isCu134OfficialHome(curPaths.telaHome)) {
         return sendErr(res, 400, '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
@@ -2105,7 +2175,7 @@ const server = http.createServer(async (req, res) => {
         && path.basename(path.dirname(customBin)).toLowerCase() === 'bin'
         ? path.dirname(path.dirname(customBin))
         : `${curPaths.telaHome.replace(/[\\/]+$/, '')}-custom`;
-      runCustomPatchInstall(curPaths.telaHome, customTargetDir);
+      runCustomPatchInstall(curPaths.telaHome, customTargetDir, mirror);
       return sendJson(res, 200, { ok: true, install: installTask });
     }
     if (pathname === '/api/setup/config' && method === 'POST') {

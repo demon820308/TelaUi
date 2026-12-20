@@ -40,11 +40,19 @@
     if (patchRow) {
       patchRow.classList.toggle('hidden', !isCustom);
       const supported = !!c.officialIsCu134;
-      if (patchBtn) patchBtn.disabled = !supported;
+      const installed = !!c.customBinExists;
+      if (patchBtn) {
+        patchBtn.textContent = installed
+          ? '✓ 已安装（支持第三方模型补丁）'
+          : '一键安装支持第三方模型补丁 (CUDA 13.4)';
+        patchBtn.disabled = installed || !supported;
+      }
       if (patchHint) {
-        patchHint.textContent = supported
-          ? (c.customBinExists ? '已检测到自定义核心，点击可重新下载覆盖补丁（仅 CUDA 13.4）。' : '下载约 41 MB 补丁包并自动复用官方 CUDA 13.4 依赖。')
-          : '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。';
+        patchHint.textContent = installed
+          ? '已检测到当前自定义核心补丁（CUDA 13.4），无需重复安装。'
+          : supported
+            ? '下载约 41 MB 补丁包并自动复用官方 CUDA 13.4 依赖。'
+            : '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。';
       }
     }
   }
@@ -112,7 +120,7 @@
               </div>
             </div>
             <div class="setup-install-row hidden" id="setupCustomPatchRow" style="margin-top:6px">
-              <button type="button" class="btn sm" id="btnSetupInstallCustom">一键安装自定义补丁 (CUDA 13.4)</button>
+              <button type="button" class="btn sm" id="btnSetupInstallCustom">一键安装支持第三方模型补丁 (CUDA 13.4)</button>
               <span class="setup-hint" id="setupCustomPatchHint"></span>
             </div>
             <div class="setup-grid2" style="margin-top:8px">
@@ -155,6 +163,15 @@
                 <option value="cu128">CUDA 12.8 (旧驱动兼容)</option>
               </select>
               <button type="button" class="btn primary sm" id="btnSetupOneClick">一键下载并安装 Tela</button>
+            </div>
+            <div class="setup-install-row" style="margin-top:6px">
+              <label class="setup-hint" for="setupDownloadMirror">下载线路：</label>
+              <select id="setupDownloadMirror" class="setup-select">
+                <option value="">GitHub 直连</option>
+                <option value="https://ghfast.top">国内镜像 (ghfast.top)</option>
+                <option value="https://gh-proxy.com">国内镜像 (gh-proxy.com)</option>
+                <option value="https://ghproxy.net">国内镜像 (ghproxy.net)</option>
+              </select>
             </div>
             <div class="setup-prog-wrap hidden" id="setupProgWrap">
               <div class="setup-prog-bar"><div class="setup-prog-fill" id="setupProgFill"></div></div>
@@ -204,6 +221,16 @@
     });
     modalEl.querySelector('#btnSetupRecheck').addEventListener('click', () => runCheckAndRefresh());
     modalEl.querySelector('#btnSetupSave').addEventListener('click', () => saveConfig());
+    const mirrorSel = modalEl.querySelector('#setupDownloadMirror');
+    if (mirrorSel) {
+      try {
+        const saved = localStorage.getItem('tela_dl_mirror');
+        if (saved !== null) mirrorSel.value = saved;
+      } catch (_) {}
+      mirrorSel.addEventListener('change', () => {
+        try { localStorage.setItem('tela_dl_mirror', mirrorSel.value); } catch (_) {}
+      });
+    }
     modalEl.querySelector('#btnSetupOneClick').addEventListener('click', () => startOneClickInstall());
     modalEl.querySelector('#btnSetupInstallCustom').addEventListener('click', () => startCustomPatchInstall());
     return modalEl;
@@ -407,13 +434,16 @@
     errEl.classList.add('hidden');
     btn.disabled = true;
     progWrap.classList.remove('hidden');
+    el.querySelector('#setupProgFill').style.width = '2%';
+    el.querySelector('#setupProgText').textContent = '[2%] 正在准备安装…';
     try {
       const telaHome = el.querySelector('#setupTelaHome').value.trim();
       const cudaVariant = el.querySelector('#setupCudaVariant').value;
+      const mirror = el.querySelector('#setupDownloadMirror').value;
       const resp = await fetch('/api/setup/install', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ telaHome, cudaVariant }),
+        body: JSON.stringify({ telaHome, cudaVariant, mirror }),
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
@@ -433,17 +463,20 @@
     errEl.classList.add('hidden');
     btn.disabled = true;
     progWrap.classList.remove('hidden');
+    el.querySelector('#setupProgFill').style.width = '2%';
+    el.querySelector('#setupProgText').textContent = '[2%] 正在准备安装自定义补丁…';
     try {
+      const mirror = el.querySelector('#setupDownloadMirror').value;
       const resp = await fetch('/api/setup/install-custom', {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: '{}',
+        body: JSON.stringify({ mirror }),
       });
       const data = await resp.json();
       if (!resp.ok || !data.ok) throw new Error(data.error || `HTTP ${resp.status}`);
       pollInstallProgress();
     } catch (e) {
-      btn.disabled = !(lastCheck && lastCheck.officialIsCu134);
+      btn.disabled = !(lastCheck && lastCheck.officialIsCu134 && !lastCheck.customBinExists);
       errEl.textContent = e.message || '启动自定义补丁安装失败';
       errEl.classList.remove('hidden');
     }
@@ -464,16 +497,17 @@
         const patchBtn = el.querySelector('#btnSetupInstallCustom');
         const progWrap = el.querySelector('#setupProgWrap');
         progWrap.classList.remove('hidden');
-        fill.style.width = `${t.progress || 0}%`;
+        const pct = Math.max(0, Math.min(100, Number(t.progress) || 0));
+        fill.style.width = `${pct}%`;
         const mb = t.totalBytes > 0
           ? ` (${(t.downloadedBytes / 1048576).toFixed(1)}/${(t.totalBytes / 1048576).toFixed(1)} MB)`
           : (t.downloadedBytes > 0 ? ` (${(t.downloadedBytes / 1048576).toFixed(1)} MB)` : '');
-        txt.textContent = `${t.message || ''}${mb}`;
+        txt.textContent = `[${pct}%] ${t.message || ''}${mb}`;
         if (t.state === 'done' || t.state === 'error' || t.state === 'idle') {
           clearInterval(installTimer);
           installTimer = null;
           btn.disabled = false;
-          if (patchBtn) patchBtn.disabled = !(lastCheck && lastCheck.officialIsCu134);
+          if (patchBtn) patchBtn.disabled = !(lastCheck && lastCheck.officialIsCu134 && !lastCheck.customBinExists);
           if (t.state === 'done') {
             if (typeof window.toast === 'function') window.toast(t.message || 'Tela 安装完成', 'ok');
             await runCheckAndRefresh();
