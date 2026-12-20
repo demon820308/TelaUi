@@ -28,8 +28,8 @@ const SAMPLERS = [
 
 const QUANT_PARTS = {
   dit: ['bf16', 'int8', 'w4a4', 'w4a8', 'nvfp4', 'nvfp4a8'],
-  text: ['auto', 'int8', 'int4', 'w4a8', 'nvfp4', 'nvfp4a8'],
-  'vae-video-dec': ['int8', 'int8:bf16', 'int4'],
+  text: ['auto', 'int8', 'int4', 'w4a8', 'w4a16', 'nvfp4', 'nvfp4a8'],
+  'vae-video-dec': ['int8', 'int8:bf16', 'int4', 'fp16'],
   'vae-video-enc': ['int8', 'fp16'],
   attn: ['fp4', 'fp8', 'int8'],
   'attn-dense': ['f16', 'fp4', 'fp8', 'int8'],
@@ -303,12 +303,32 @@ const PARAMS = {
       { value: 'taylor', label: 'taylor · 泰勒展开近似' },
       { value: 'reuse+tea', label: 'reuse+tea · 组合' },
       { value: 'reuse+taylor', label: 'reuse+taylor · 组合' },
+      { value: 'liteca', label: 'liteca · LiteCa（10+ 步确定性 ODE 提速 1.7x）' },
     ],
-    help: '复用相邻步的计算结果以加速；25 步 Euler 建议配 --step-cache-thresh 0.30',
+    help: '复用相邻步的计算结果以加速；25 步 Euler 可用 tea (0.30) 或 liteca（零额外参数，仅确定性 ODE 采样器）',
   },
   stepCacheThresh: {
     flag: '--step-cache-thresh', type: 'number', group: 'perf', min: 0, max: 1, step: 0.01,
-    label: '步缓存阈值', showIf: { key: 'stepCache', notIn: ['off', ''] },
+    label: '步缓存阈值', showIf: { key: 'stepCache', in: ['tea', 'taylor', 'reuse+tea', 'reuse+taylor'] },
+  },
+  spectral: {
+    flag: '--spectral', type: 'select', group: 'perf', default: 'off',
+    requiresCapability: 'spectral',
+    label: 'Spectral Tracing (--spectral)',
+    options: [
+      { value: 'off', label: 'off · 关闭' },
+      { value: 'on', label: 'on · 粗到精 DCT 加速' },
+      { value: 'speed', label: 'speed · 连同参考图/视频一起粗步压缩（+0B 显存）' },
+    ],
+    help: 'v0.5.24+；仅限 lcm/euler/piflow/res_multistep/dpmpp_2m，且不能与窗口/重绘/配音/续写/ControlNet/Latent 超分同用',
+  },
+  spectralSpec: {
+    flag: '', type: 'text', group: 'perf',
+    requiresCapability: 'spectral',
+    label: 'Spectral 自定义后缀',
+    placeholder: '如 0.01 或 0.65@0,1.0@2',
+    help: '可选：附加到 --spectral on|speed 后，格式 :<delta>[:<min_scale>] 或 :<schedule>',
+    showIf: { key: 'spectral', in: ['on', 'speed'] },
   },
   cudaGraph: {
     flag: '--cuda-graph', type: 'select', group: 'perf', default: 'auto',
@@ -384,6 +404,21 @@ const PARAMS = {
   },
 
   // ── 超分 ──────────────────────────────────────────
+  latentUpscaler: {
+    flag: '--latent-upscaler', type: 'text', group: 'upscale',
+    requiresCapability: 'latentUpscaler',
+    label: 'Latent 超分 / TaoMate-RefVSR (--latent-upscaler)',
+    placeholder: '如 minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors',
+    help: '从 latent_upscale_models/ 按文件名或路径解析；支持 SelfLift 3D-Conv 与 TaoMate-RefVSR 2K',
+  },
+  latentUpscalerSpec: {
+    flag: '', type: 'text', group: 'upscale',
+    requiresCapability: 'latentUpscaler',
+    label: 'Latent 超分修饰符',
+    placeholder: '如 :6+2:size=1920x1088 或 :denoise=0.5:steps=2',
+    help: '可选：附加到 --latent-upscaler 后；:<S1>+<S2> 为 SelfLift split（不可与 --window-frames 同用）',
+    showIf: { key: 'latentUpscaler', notEmpty: true },
+  },
   upscaler: {
     flag: '--upscaler', type: 'select', group: 'upscale', default: 'off',
     label: '放大器',
@@ -645,6 +680,36 @@ const PARAMS = {
       { value: 'yuv420p', label: 'yuv420p · 兼容性最好' },
       { value: 'yuv444p', label: 'yuv444p · 色度无抽样' },
     ],
+  },
+  videoCodec: {
+    flag: '--video-codec', type: 'select', group: 'output', default: 'libx264',
+    requiresCapability: 'videoCodec',
+    label: '视频编码器 (--video-codec)',
+    options: [
+      { value: 'libx264', label: 'libx264 · 默认（位精确）' },
+      { value: 'h264_nvenc', label: 'h264_nvenc · NVENC 硬件编码' },
+      { value: 'auto', label: 'auto · 优先 NVENC，失败回退 libx264' },
+    ],
+    help: 'v0.5.24+；h264_nvenc 推荐搭配 --video-preset p4（47.23 dB PSNR）',
+  },
+  videoPreset: {
+    flag: '--video-preset', type: 'text', group: 'output',
+    requiresCapability: 'videoCodec',
+    label: '编码速度预设 (--video-preset)',
+    placeholder: 'NVENC: p1..p7（推荐 p4）；x264: ultrafast..placebo',
+    showIf: { key: 'videoCodec', in: ['libx264', 'h264_nvenc', 'auto'] },
+  },
+  previewMode: {
+    flag: '', type: 'select', group: 'output', default: '',
+    label: '实时预览模式 (--preview)',
+    options: [
+      { value: '', label: '默认（跟随运行模式：HUD=on，其它=off）' },
+      { value: 'on', label: 'on · TAEH3 自动发现/下载 + 线性回退' },
+      { value: 'linear', label: 'linear · 仅快速线性预览（不联网下载）' },
+      { value: 'vae', label: 'vae · 强制 TAEH3 神经预览' },
+      { value: 'off', label: 'off · 完全关闭预览' },
+    ],
+    help: 'v0.5.22+；选 linear 可避免在线自动下载 9.9MB taeh3_decoder_int8.safetensors',
   },
   previewScale: {
     flag: '--preview-scale', type: 'number', group: 'output', min: 0.5, max: 4, step: 0.25,

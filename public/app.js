@@ -644,10 +644,14 @@ function renderForm() {
                 ${renderField('sparkWarmup', { ...S.schema.params.sparkWarmup, label: 'Spark Warmup', placeholder: '0.12' }, true)}
               </div>
               ${renderField('sparkReblockReuse', S.schema.params.sparkReblockReuse, true)}
-              ${renderField('stepCacheThresh', { ...S.schema.params.stepCacheThresh, label: 'TeaCache 阈值 Threshold', placeholder: '0.30' }, true)}
+              ${renderField('stepCacheThresh', { ...S.schema.params.stepCacheThresh, label: '步缓存阈值 Threshold', placeholder: '0.30' }, true)}
               <div class="row-2">
                 ${renderField('stepCache', S.schema.params.stepCache, true)}
                 ${renderField('cudaGraph', S.schema.params.cudaGraph, true)}
+              </div>
+              <div class="row-2">
+                ${renderField('spectral', S.schema.params.spectral, true)}
+                ${renderField('spectralSpec', S.schema.params.spectralSpec, true)}
               </div>
               ${renderField('swigluQuant', S.schema.params.swigluQuant, true)}
             </div>

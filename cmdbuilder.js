@@ -256,8 +256,9 @@ function validate(form, opts) {
     }
   }
 
-  // GAP-A：短阶梯配步缓存提示
+  // GAP-A：短阶梯配步缓存提示 & LiteCa 采样器检查
   if (f.stepCache && f.stepCache !== 'off') {
+    const isLiteca = f.stepCache === 'liteca';
     let estSteps = null;
     if (!isEmpty(f.steps) && !Number.isNaN(num(f.steps))) {
       estSteps = num(f.steps);
@@ -267,12 +268,50 @@ function validate(form, opts) {
     } else if (/default|anyflow2|viggle-remake/i.test(String(f.preset || ''))) {
       estSteps = 6;
     }
-    if (estSteps !== null && estSteps <= 8) {
+    if (isLiteca) {
+      const smp = String(f.sampler || 'lcm');
+      if (!['euler', 'dpmpp_2m', 'res_multistep', 'piflow'].includes(smp)) {
+        warnings.push({ field: 'stepCache', msg: `LiteCa 仅对确定性 ODE 采样器（euler/dpmpp_2m/res_multistep/piflow）生效，当前 ${smp} 会被自动跳过` });
+      } else if (estSteps !== null && estSteps < 10) {
+        warnings.push({ field: 'stepCache', msg: `LiteCa 面向 10+ 步非蒸馏调度，当前仅约 ${estSteps} 步，加速有限` });
+      }
+    } else if (estSteps !== null && estSteps <= 8) {
       warnings.push({
         field: 'stepCache',
         msg: `TeaCache 标定区间为 25 步 Euler，当前仅约 ${estSteps} 步，跳步空间有限`,
       });
     }
+  }
+
+  // --spectral 互斥与采样器校验（v0.5.24+）
+  if (f.spectral && f.spectral !== 'off') {
+    const smp = String(f.sampler || 'lcm');
+    if (!['lcm', 'euler', 'piflow', 'res_multistep', 'dpmpp_2m'].includes(smp)) {
+      errors.push({ field: 'spectral', msg: `--spectral 不支持采样器 ${smp}（仅支持 lcm/euler/piflow/res_multistep/dpmpp_2m）` });
+    }
+    const conflicts = [];
+    if (windowed) conflicts.push('--window-frames');
+    if (BOOL_TRUE(f.remake)) conflicts.push('--remake');
+    if (!isEmpty(f.dubVideo)) conflicts.push('--dub');
+    if (Array.isArray(f.extends) && f.extends.some((e) => e && !isEmpty(e.path))) conflicts.push('--extend');
+    if (!isEmpty(f.guidance) && f.guidance !== 'linear' && f.guidance !== 'off') conflicts.push('--guidance');
+    if (!isEmpty(f.slg) && f.slg !== 'off') conflicts.push('--slg');
+    if (f.diffDiffusion === 'on') conflicts.push('--diff-diffusion on');
+    if (!isEmpty(f.canvas)) conflicts.push('--canvas');
+    if (!isEmpty(f.mask)) conflicts.push('--mask');
+    if (BOOL_TRUE(f.facefix)) conflicts.push('--facefix');
+    if (!isEmpty(f.controlnet)) conflicts.push('--controlnet');
+    if (!isEmpty(f.latentUpscaler)) conflicts.push('--latent-upscaler');
+    if (!isEmpty(f.keyframeUntil) && num(f.keyframeUntil) > 0) conflicts.push('--keyframe-until > 0');
+    if (!isEmpty(f.denoise) && num(f.denoise) < 1) conflicts.push('--denoise < 1');
+    if (conflicts.length) {
+      errors.push({ field: 'spectral', msg: `--spectral 不能与 ${conflicts.join('、')} 同用` });
+    }
+  }
+
+  // --latent-upscaler split 模式与窗口化互斥
+  if (!isEmpty(f.latentUpscaler) && windowed && /:\d+\+\d+/.test(String(f.latentUpscalerSpec || ''))) {
+    errors.push({ field: 'latentUpscalerSpec', msg: '--latent-upscaler split 模式（:<S1>+<S2>）不能与 --window-frames 同用' });
   }
 
   // 多视频 + pcrg / ref-mask
@@ -568,6 +607,7 @@ function buildArgs(form, opts) {
     'upscaler', 'upscalerPath', 'upscalerScale', 'upscalerVae', 'upscalerQuant',
     'upscalerDetail', 'upscalerInterval', 'upscalerColorFix', 'upscalerBatch',
     'upscalerOverlap', 'upscalerTile', 'upscalerTileOverlap', 'upscalerNoise', 'upscalerSeed',
+    'latentUpscaler', 'latentUpscalerSpec', 'spectral', 'spectralSpec', 'previewMode',
     'controlnet', 'controlVideo',
     'quant', 'outputPath', 'outputExt', 'overwrite', 'offline', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
   ]);
@@ -683,6 +723,22 @@ function buildArgs(form, opts) {
     pushRepeat('--quant', quants);
   }
 
+  // ── Spectral Tracing（v0.5.24+）──────────────────
+  if (!isUpscaleOnly && caps.spectral && f.spectral && f.spectral !== 'off') {
+    let spec = String(f.spectral);
+    const suffix = String(f.spectralSpec || '').trim().replace(/^:+/, '');
+    if (suffix) spec += `:${suffix}`;
+    args.push('--spectral', spec);
+  }
+
+  // ── Latent 超分 / TaoMate-RefVSR ─────────────────
+  if (!isUpscaleOnly && caps.latentUpscaler && !isEmpty(f.latentUpscaler)) {
+    let spec = String(f.latentUpscaler).trim();
+    const mod = String(f.latentUpscalerSpec || '').trim();
+    if (mod) spec += mod.startsWith(':') ? mod : `:${mod}`;
+    args.push('--latent-upscaler', spec);
+  }
+
   // ── 超分修饰符 ───────────────────────────────────
   const upBase = f.upscaler === '__custom__' ? String(f.upscalerPath || '').trim() : String(f.upscaler || '');
   if (upBase && upBase !== 'off') {
@@ -729,11 +785,13 @@ function buildArgs(form, opts) {
     args.push('-o', String(f.outputPath));
   }
 
-  // ── 预览：hud 模式开启实时 HUD（默认 3x 缩放提高清晰度），否则关闭以输出干净日志 ─
+  // ── 预览：优先使用显式 previewMode；否则 hud 开启实时 HUD，其它关闭 ─
   if (!args.includes('--preview')) {
-    args.push('--preview', f.engineMode === 'hud' ? 'on' : 'off');
+    const pm = !isEmpty(f.previewMode) ? String(f.previewMode) : (f.engineMode === 'hud' ? 'on' : 'off');
+    args.push('--preview', pm);
   }
-  if (f.engineMode === 'hud' && !args.includes('--preview-scale')) {
+  const activePreview = args[args.indexOf('--preview') + 1];
+  if (activePreview && activePreview !== 'off' && f.engineMode === 'hud' && !args.includes('--preview-scale')) {
     args.push('--preview-scale', '3');
   }
 

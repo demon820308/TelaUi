@@ -329,6 +329,22 @@ async function fetchLatestRelease(force = false) {
     releaseCache = { at: Date.now(), data: out };
     return out;
   } catch (e) {
+    // REST API 匿名限流时回退解析 Atom 源
+    try {
+      const atomUrl = 'https://github.com/sfumato-ai/tela/releases.atom';
+      const resp = await fetchAllowlisted(atomUrl, 4, 5000);
+      if (resp.ok) {
+        const xml = await resp.text();
+        const entry = (xml.match(/<entry>[\s\S]*?<\/entry>/i) || [''])[0];
+        const tag = ((entry.match(/<title>\s*([^<]+?)\s*<\/title>/i) || [])[1] || '').trim();
+        const link = ((entry.match(/href="(https:\/\/github\.com\/sfumato-ai\/tela\/releases\/tag\/[^"]+)"/i) || [])[1] || 'https://github.com/sfumato-ai/tela/releases/latest');
+        if (tag) {
+          const out = { ok: true, latestVersion: tag, releaseUrl: link, error: null };
+          releaseCache = { at: Date.now(), data: out };
+          return out;
+        }
+      }
+    } catch (_) {}
     return { ok: false, latestVersion: '', releaseUrl: 'https://github.com/sfumato-ai/tela/releases/latest', error: e.message || '检查失败' };
   }
 }
@@ -441,7 +457,13 @@ async function runOneClickInstall(targetHome, cudaVariant) {
     if (jobs.resident && jobs.resident.proc) {
       await jobs.stopResident();
     }
-    fs.copyFileSync(exeFound, path.join(binDir, 'tela.exe'));
+    // v0.5.24+ Windows 包随 tela.exe 附带共享 DLL（如 codec_gazer），整目录合并复制
+    const exeDir = path.dirname(exeFound);
+    if (path.basename(exeDir).toLowerCase() === 'bin') {
+      copyDirMerge(exeDir, binDir);
+    } else {
+      fs.copyFileSync(exeFound, path.join(binDir, 'tela.exe'));
+    }
     const presetsSrc = findFileRecursive(extractDir, 'default.txt');
     if (presetsSrc && path.basename(path.dirname(presetsSrc)).toLowerCase() === 'presets') {
       copyDirMerge(path.dirname(presetsSrc), path.join(targetHome, 'presets'));
@@ -573,6 +595,7 @@ function detectCapabilities(force) {
     controlnet: false, refmod: false, shots: false, quantize: false,
     extend: false, guidance: false, slg: false, dub: false,
     from: false, metadata: false, offline: false, refinerResidency: false,
+    spectral: false, liteca: false, videoCodec: false, latentUpscaler: false, previewVae: false,
   };
   if (!fs.existsSync(cfg.TELA_HOME) || !fs.existsSync(cfg.TELA_BIN)) {
     return Promise.resolve(emptyCaps);
@@ -599,6 +622,11 @@ function detectCapabilities(force) {
         metadata: /--metadata\b/i.test(out),
         offline: /--offline\b/i.test(out),
         refinerResidency: /--refiner-residency\b/i.test(out),
+        spectral: /--spectral\b/i.test(out),
+        liteca: /\bliteca\b/i.test(out),
+        videoCodec: /--video-codec\b/i.test(out),
+        latentUpscaler: /--latent-upscaler\b/i.test(out),
+        previewVae: /--preview\b[\s\S]{0,120}\b(?:vae|linear)\b/i.test(out),
       };
       if (out.trim()) capCache = caps;
       resolve(caps);
@@ -752,6 +780,36 @@ const BUILTIN_TEMPLATES = [
         refVlmDrop: true,
         vramBudget: '8gb',
         spark: true,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_multiref_spectral_speed',
+    name: '多参考融合 · Spectral Speed (v0.5.24+)',
+    scenario: 'multiref',
+    builtin: true,
+    snapshot: {
+      scenario: 'multiref',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        refTokens: 'full',
+        refVlmDrop: true,
+        vramBudget: '8gb',
+        spark: true,
+        spectral: 'speed',
         cudaGraph: 'auto',
         swigluQuant: true,
       },
@@ -1076,6 +1134,65 @@ const BUILTIN_TEMPLATES = [
         spark: true,
         stepCache: 'tea',
         stepCacheThresh: 0.3,
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_liteca_25',
+    name: '文生视频 · 25 步 LiteCa (v0.5.24+)',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'fl2va25',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [],
+      form: {
+        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'euler',
+        steps: 25,
+        cfg: 1.0,
+        shift: '6/3',
+        lorasExplicitNone: true,
+        loraNone: true,
+        vramBudget: '8gb',
+        spark: true,
+        stepCache: 'liteca',
+        cudaGraph: 'auto',
+        swigluQuant: true,
+      },
+    },
+  },
+  {
+    id: 'builtin_t2v_taomate_refvsr_2k',
+    name: '文生视频 · TaoMate-RefVSR 2K (v0.5.24+)',
+    scenario: 't2v',
+    builtin: true,
+    snapshot: {
+      scenario: 't2v',
+      engineMode: 'hud',
+      scheduleMode: 'pika6',
+      accelMode: 'tela',
+      seedMode: 'random',
+      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
+      form: {
+        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
+        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
+        audio: 'generate',
+        sampler: 'lcm',
+        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
+        cfg: 1.0,
+        shift: '12/3',
+        vramBudget: '8gb',
+        spark: true,
+        latentUpscaler: 'taomate_refvsr_2k.safetensors',
+        latentUpscalerSpec: ':denoise=0.5:steps=2',
         cudaGraph: 'auto',
         swigluQuant: true,
       },
