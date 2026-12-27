@@ -14,24 +14,31 @@ const {
   validateRefmod,
   buildQuantizeArgs,
   validateQuantize,
+  buildDecodeArgs,
+  validateDecode,
+  buildPullArgs,
+  validatePull,
   prettyArgs,
 } = require('./cmdbuilder');
 const workflowModel = require('./workflow');
 
 const http = require('http');
 const MAX_LOG_LINES = 4000;
+const MAX_CLI_LINES = 20000;
 const RESIDENT_PORT = 8765;
-const MAX_HTTP_REF_BYTES = 96 * 1024 * 1024;
 const HTTP_ALLOWED_OPTIONS = new Set([
-  'sampler', 'shift', 'knots', 'prompt-neg',
-  'spark', 'spark-topk', 'spark-warmup', 'spark-reblock-reuse',
-  'step-cache', 'step-cache-thresh', 'swiglu-quant',
-  'window-frames', 'window-overlap', 'window-blend', 'window-rope',
+  'sampler', 'shift', 'knots', 'prompt-neg', 'guidance', 'slg', 'spectral',
+  'spark', 'spark-topk', 'spark-warmup', 'spark-reblock-reuse', 'spark-min-rows',
+  'step-cache', 'step-cache-thresh', 'step-cache-alpha', 'swiglu-quant',
+  'reuse', 'reuse-blocks', 'reuse-anchor', 'reuse-schedule',
+  'window-frames', 'window-overlap', 'window-blend', 'window-rope', 'prefix-noise-aug',
+  'guide-megapixels', 'sheet-megapixels',
   'ref-tokens', 'ref-cache', 'ref-vlm-drop', 'ref-mask', 'keyframe-until', 'pins',
-  'first-frame', 'last-frame', 'canvas', 'mask',
+  'first-frame', 'last-frame', 'canvas', 'mask', 'extend', 'dub',
   'controlnet', 'control', 'dial',
-  'denoise', 'diff-diffusion', 'facefix', 'remake', 'crf', 'pix-fmt',
-  'refmod', 'upscaler',
+  'denoise', 'diff-diffusion', 'facefix', 'remake', 'resume-step',
+  'crf', 'pix-fmt', 'video-codec', 'video-preset',
+  'refmod', 'upscaler', 'latent-upscaler',
 ]);
 
 function mediaMime(filePath) {
@@ -92,6 +99,8 @@ class JobManager extends EventEmitter {
       checkpoint: '',
       signature: '',
       port: RESIDENT_PORT,
+      startFree: false,
+      idleUnloadSeconds: 0,
       error: null,
       health: null,
     };
@@ -108,6 +117,9 @@ class JobManager extends EventEmitter {
       pid: r.proc ? r.proc.pid : null,
       error: r.error,
       ready: !!(h && h.ready),
+      vramLoaded: h && h.vram_loaded !== undefined ? !!h.vram_loaded : (r.state === 'ready'),
+      startFree: !!r.startFree,
+      idleUnloadSeconds: h && h.idle_unload_seconds != null ? Number(h.idle_unload_seconds) : (r.idleUnloadSeconds || 0),
       vramFreeMb: h && h.vram_free_mb != null ? h.vram_free_mb : null,
       vramTotalMb: h && h.vram_total_mb != null ? h.vram_total_mb : null,
       jobsInProgress: h && h.jobs_in_progress != null ? h.jobs_in_progress : 0,
@@ -262,9 +274,16 @@ class JobManager extends EventEmitter {
     const dwdAdapter = cfgOpts.dwdAdapter || '';
     const platoKey = cfgOpts.platoKey || '';
     const imageVae = cfgOpts.imageVae || '';
+    const startFree = !!cfgOpts.startFree;
+    const idleUnloadSeconds = Number.isFinite(Number(cfgOpts.idleUnloadSeconds))
+      ? Math.max(0, Math.min(31536000, Math.round(Number(cfgOpts.idleUnloadSeconds))))
+      : (r.idleUnloadSeconds || 0);
     const quantArgs = Array.isArray(cfgOpts.quantArgs) ? cfgOpts.quantArgs : [];
     const loraArgs = Array.isArray(cfgOpts.loraArgs) ? cfgOpts.loraArgs : [];
-    const sig = JSON.stringify({ ck, preset, te, vb, ramBudget, spillDir, pc, cudaGraph, qkvChunk, dwdAdapter, platoKey, imageVae, quantArgs, loraArgs });
+    const sig = JSON.stringify({
+      ck, preset, te, vb, ramBudget, spillDir, pc, cudaGraph, qkvChunk,
+      dwdAdapter, platoKey, imageVae, startFree, idleUnloadSeconds, quantArgs, loraArgs,
+    });
 
     if (r.state === 'ready' && r.proc && r.signature === sig) {
       try {
@@ -292,11 +311,16 @@ class JobManager extends EventEmitter {
     r.state = 'starting';
     r.checkpoint = ck;
     r.signature = sig;
+    r.startFree = startFree;
+    r.idleUnloadSeconds = idleUnloadSeconds;
     r.error = null;
     r.health = null;
     this.emit('resident:update', this.residentStatus());
 
-    const args = ['serve', '--listen', `127.0.0.1:${r.port}`];
+    // 仅绑定 127.0.0.1 本地回环，安全启用 --allow-local-paths 以直通本地素材与修饰符
+    const args = ['serve', '--listen', `127.0.0.1:${r.port}`, '--allow-local-paths'];
+    if (startFree) args.push('--start-free');
+    if (idleUnloadSeconds > 0) args.push('--idle-unload-seconds', String(idleUnloadSeconds));
     if (ck) args.push('--checkpoint', ck);
     if (preset) args.push('--preset', preset);
     if (te) args.push('--text-encoder', te);
@@ -431,6 +455,7 @@ class JobManager extends EventEmitter {
           exitCode: j.exitCode,
           outputPath: j.outputPath,
           outputUrl: j.outputUrl,
+          previewUrl: j.previewUrl || null,
           warnings: j.warnings,
           errors: j.errors,
           state: j.state,
@@ -440,10 +465,10 @@ class JobManager extends EventEmitter {
     } catch (e) { /* 持久化失败不影响执行 */ }
   }
 
-  /** 创建任务（仅入队，不执行）。支持 kind: 'render' | 'refmod' | 'quantize' */
+  /** 创建任务（仅入队，不执行）。支持 kind: 'render' | 'refmod' | 'quantize' | 'decode' | 'pull' */
   create(form, opts) {
     const kind = (opts && opts.kind) || (form && form.kind) || 'render';
-    if (!['render', 'refmod', 'quantize'].includes(kind)) {
+    if (!['render', 'refmod', 'quantize', 'decode', 'pull'].includes(kind)) {
       throw new Error(`不支持的任务类型: ${kind}`);
     }
     const id = 'job_' + Date.now().toString(36) + '_' + (++this.seq);
@@ -455,6 +480,15 @@ class JobManager extends EventEmitter {
     } else if (kind === 'quantize') {
       built = buildQuantizeArgs(form);
       v = validateQuantize(form);
+    } else if (kind === 'decode') {
+      if (form && form.output && !path.isAbsolute(form.output)) {
+        form.output = path.join(cfg.OUTPUT_DIR, form.output);
+      }
+      built = buildDecodeArgs(form);
+      v = validateDecode(form);
+    } else if (kind === 'pull') {
+      built = buildPullArgs(form);
+      v = validatePull(form);
     } else if (opts && Array.isArray(opts.args)) {
       // 工作流阶段：命令已由 workflow.js 编译好，这里不再走场景式构建
       built = { args: opts.args, pretty: prettyArgs(opts.args) };
@@ -465,10 +499,29 @@ class JobManager extends EventEmitter {
       if (form && form.outputPath && !path.isAbsolute(form.outputPath)) {
         form.outputPath = path.join(cfg.OUTPUT_DIR, form.outputPath);
       }
+      // --stop-after-step 要求输出为 .safetensors；未指定时自动落到输出目录
+      if (form && form.stopAfterStep !== undefined && form.stopAfterStep !== '' && form.stopAfterStep !== null) {
+        const k = Math.round(Number(form.stopAfterStep));
+        if (k >= 1 && (!form.outputPath || !/\.safetensors$/i.test(String(form.outputPath)))) {
+          const ts = new Date();
+          const p = (n) => String(n).padStart(2, '0');
+          const stamp = `${ts.getFullYear()}${p(ts.getMonth() + 1)}${p(ts.getDate())}_${p(ts.getHours())}${p(ts.getMinutes())}${p(ts.getSeconds())}`;
+          const base = form.outputPath
+            ? path.join(path.dirname(form.outputPath), path.basename(form.outputPath, path.extname(form.outputPath)))
+            : path.join(cfg.OUTPUT_DIR, `${stamp}_${form.scenario || 'render'}_step${k}`);
+          form.outputPath = `${base}.safetensors`;
+        }
+      }
       built = buildArgs(form, opts);
       v = validate(form, opts);
     }
 
+    let hfToken = '';
+    if (kind === 'pull' && form && form.hfToken) {
+      hfToken = String(form.hfToken).trim();
+      form = { ...form };
+      delete form.hfToken;
+    }
     const job = {
       id,
       kind,
@@ -489,6 +542,9 @@ class JobManager extends EventEmitter {
       finishedAt: null,
       outputPath: null,
       outputUrl: null,
+      previewUrl: null,
+      _capabilities: opts && opts.capabilities ? opts.capabilities : null,
+      _hfToken: hfToken,
       _proc: null,
       _subs: new Set(),
     };
@@ -618,10 +674,12 @@ class JobManager extends EventEmitter {
       exitCode: j.exitCode,
       outputPath: j.outputPath,
       outputUrl: j.outputUrl,
+      previewUrl: j.previewUrl || null,
       warnings: j.warnings,
       errors: j.errors,
       state: j.state,
       logCount: j.logs.length,
+      pid: j._proc ? j._proc.pid : (j.status === 'running' && j.form && j.form.engineMode === 'resident' && this.resident.proc ? this.resident.proc.pid : null),
       form: j.form,
       prompt: String(titlePrompt).slice(0, 160),
       elapsedSec: j.startedAt
@@ -747,15 +805,33 @@ class JobManager extends EventEmitter {
     this.emit(event, job);
   }
 
-  _log(job, text, level) {
-    if (job.logs.length >= MAX_LOG_LINES) job.logs.shift();
-    const entry = { t: Date.now(), text, level: level || 'info' };
-    job.logs.push(entry);
+  _log(job, text, level, replace) {
+    const entry = { t: Date.now(), text, level: level || 'info', ...(replace ? { replace: true } : {}) };
+    if (replace && job.logs.length) {
+      job.logs[job.logs.length - 1] = entry;
+    } else {
+      if (job.logs.length >= MAX_LOG_LINES) job.logs.shift();
+      job.logs.push(entry);
+    }
     // 工作流父任务用这个钩子镜像子阶段日志（挂在 job 上，避免订阅竞态漏掉首条）
     if (typeof job._onLog === 'function') {
       try { job._onLog(entry); } catch (_) { /* 回调异常不影响任务 */ }
     }
     this._broadcast(job, 'job:log', { id: job.id, entry });
+  }
+
+  _cli(job, text, stream, partial) {
+    if (!Array.isArray(job._cli)) job._cli = [];
+    const s = stream || 'out';
+    const entry = { t: Date.now(), text: String(text), stream: s, partial: !!partial };
+    const last = job._cli[job._cli.length - 1];
+    if (last && last.partial && last.stream === s) {
+      job._cli[job._cli.length - 1] = entry;
+    } else {
+      if (job._cli.length >= MAX_CLI_LINES) job._cli.shift();
+      job._cli.push(entry);
+    }
+    this._broadcast(job, 'job:cli', { id: job.id, entry });
   }
 
   _pump() {
@@ -795,6 +871,15 @@ class JobManager extends EventEmitter {
     if (job.form && (job.form.overwrite === true || job.form.overwrite === 'true' || job.form.overwrite === 'on')) {
       env.TELA_OVERWRITE = '1';
     }
+    if (kind === 'pull' && job.form) {
+      if (job.form.hfEndpoint && String(job.form.hfEndpoint).trim()) {
+        env.HF_ENDPOINT = String(job.form.hfEndpoint).trim();
+      }
+      if (job._hfToken) {
+        env.HF_TOKEN = job._hfToken;
+        job._hfToken = '';
+      }
+    }
 
     let proc;
     try {
@@ -819,6 +904,91 @@ class JobManager extends EventEmitter {
     let lastLogText = '';
     let lastHudStepKey = '';
     let fatalLine = null;
+    const selfLiftSplit = (() => {
+      const a = job.args || [];
+      let luSpec = '';
+      let knotSteps = 0;
+      let explicitSteps = 0;
+      for (let i = 0; i < a.length - 1; i++) {
+        if (a[i] === '--latent-upscaler') luSpec = String(a[i + 1] || '');
+        else if (a[i] === '--knots') {
+          const pts = String(a[i + 1] || '').split(',').map((x) => x.trim()).filter(Boolean);
+          if (pts.length >= 2) knotSteps = pts.length - 1;
+        } else if (a[i] === '--steps') {
+          const n = Number(a[i + 1]);
+          if (Number.isFinite(n) && n >= 1) explicitSteps = Math.round(n);
+        }
+      }
+      if (!luSpec) return null;
+      const m = luSpec.match(/(?:^|:)(\d+)\+(\d+)(?=$|:)/);
+      if (m) return { s1: Number(m[1]), s2: Number(m[2]), total: Number(m[1]) + Number(m[2]) };
+      if (/(?:^|:)denoise=[^:]+/i.test(luSpec) || /(?:^|:)steps=\d+/i.test(luSpec)) {
+        const s1 = knotSteps || explicitSteps || 6;
+        const sm = luSpec.match(/(?:^|:)steps=(\d+)(?=$|:)/i);
+        const s2 = sm ? Number(sm[1]) : 2;
+        if (s1 >= 1 && s2 >= 1) return { s1, s2, total: s1 + s2 };
+      }
+      return null;
+    })();
+    const createSelfLiftFormatter = () => {
+      const st = { stage: 1, sawS1End: false, lastKey: '', lastGlobal: 0 };
+      return (line) => {
+        if (!selfLiftSplit) return null;
+        const m = line.match(/^\s*step\s+(\d+)\/(\d+)([\s\S]*)$/i);
+        if (!m) return null;
+        const cur = Number(m[1]);
+        const tot = Number(m[2]);
+        const rest = m[3];
+        const { s1, s2, total } = selfLiftSplit;
+        let stageStep = cur;
+        let globalStep = cur;
+
+        if (tot === total) {
+          if (cur > s1) {
+            st.stage = 2;
+            st.sawS1End = true;
+            stageStep = cur - s1;
+            globalStep = cur;
+          } else if (st.stage === 2 || (st.sawS1End && cur < st.lastGlobal)) {
+            st.stage = 2;
+            stageStep = Math.min(s2, cur);
+            globalStep = Math.min(total, s1 + stageStep);
+          } else {
+            stageStep = Math.min(s1, cur);
+            globalStep = cur;
+            if (cur >= s1) st.sawS1End = true;
+          }
+        } else if (tot === s1 && st.stage === 1 && !(st.sawS1End && cur < st.lastGlobal)) {
+          stageStep = cur;
+          globalStep = cur;
+          if (cur >= s1) st.sawS1End = true;
+        } else if (tot === s2 && (st.stage === 2 || st.sawS1End || s1 !== s2)) {
+          st.stage = 2;
+          stageStep = cur;
+          globalStep = Math.min(total, s1 + cur);
+        } else {
+          return null;
+        }
+
+        if (globalStep > st.lastGlobal) st.lastGlobal = globalStep;
+        const label = st.stage === 1 ? '一采' : '二采';
+        const stageTot = st.stage === 1 ? s1 : s2;
+        const stepKey = `${st.stage}:${stageStep}`;
+        const sameStep = stepKey === st.lastKey;
+        st.lastKey = stepKey;
+        const filled = Math.round((st.lastGlobal / total) * 24);
+        const bar = '█'.repeat(filled) + '·'.repeat(24 - filled);
+        const cleanRest = rest.replace(/[█▓▒░·]{8,}/, bar);
+        return {
+          text: `[${label} ${stageStep}/${stageTot} | 总 ${st.lastGlobal}/${total}]${cleanRest}`,
+          sameStep,
+          globalStep: st.lastGlobal,
+          globalTotal: total,
+        };
+      };
+    };
+    const formatLogStep = createSelfLiftFormatter();
+    this._cli(job, '$ ' + (job.cmd || 'tela ' + kind), 'cmd', false);
 
     const emitAnsiFrame = () => {
       if (!ansiFrame.length) return;
@@ -890,6 +1060,19 @@ class JobManager extends EventEmitter {
         }
       }
 
+      // 完整原样 CLI 输出流（仅剥离 Kitty 二进制帧与 ANSI 控制码，不丢弃 HUD/半块行、不改写、不覆盖 \r、不截断）
+      const cliParts = s.split(/(\r?\n|\r)/);
+      const cliTail = cliParts.pop() || '';
+      const cliStream = isErr ? 'err' : 'out';
+      for (let ci = 0; ci < cliParts.length; ci += 2) {
+        const cleanPart = stripAnsi(cliParts[ci]);
+        this._cli(job, cleanPart, cliStream, false);
+      }
+      if (cliTail) {
+        const cleanTail = stripAnsi(cliTail);
+        if (cleanTail) this._cli(job, cleanTail, cliStream, true);
+      }
+
       const lines = s.split(/\r?\n|\r/);
       const tail = lines.pop() || '';
       if (isErr) stderrBuf = tail + stderrBuf; else stdoutBuf = tail + stdoutBuf;
@@ -906,10 +1089,16 @@ class JobManager extends EventEmitter {
             const patch = parseLine(hudText, job.state);
             if (patch) this._applyPatch(job, patch);
             if (patch && (patch.step || patch.phase || /^✓/.test(hudText))) {
-              const key = patch.step ? `step:${patch.step}/${patch.totalSteps}` : `phase:${patch.phase || hudText}`;
-              if (key !== lastHudStepKey) {
-                lastHudStepKey = key;
-                this._log(job, hudText, isErr ? 'stderr' : 'info');
+              const slLog = formatLogStep(hudText);
+              if (slLog) {
+                job._selfLiftProgress = { step: slLog.globalStep, total: slLog.globalTotal };
+                this._log(job, slLog.text, isErr ? 'stderr' : 'info', slLog.sameStep);
+              } else {
+                const key = patch.step ? `step:${patch.step}/${patch.totalSteps}` : `phase:${patch.phase || hudText}`;
+                if (key !== lastHudStepKey) {
+                  lastHudStepKey = key;
+                  this._log(job, hudText, isErr ? 'stderr' : 'info');
+                }
               }
             }
           }
@@ -927,7 +1116,13 @@ class JobManager extends EventEmitter {
 
         if (clean.length < 500 && clean !== lastLogText) {
           lastLogText = clean;
-          this._log(job, clean, isErr ? 'stderr' : 'info');
+          const slLog = formatLogStep(clean);
+          if (slLog) {
+            job._selfLiftProgress = { step: slLog.globalStep, total: slLog.globalTotal };
+            this._log(job, slLog.text, isErr ? 'stderr' : 'info', slLog.sameStep);
+          } else {
+            this._log(job, clean, isErr ? 'stderr' : 'info');
+          }
         }
       }
     };
@@ -964,17 +1159,18 @@ class JobManager extends EventEmitter {
     });
   }
 
-  _fileToDataUri(filePath) {
-    const fp = String(filePath || '').trim();
-    if (!fp) return null;
-    if (/^data:[^;]+;base64,/i.test(fp)) return fp;
-    if (!fs.existsSync(fp)) throw new Error(`参考文件不存在: ${fp}`);
-    const st = fs.statSync(fp);
-    if (st.size > MAX_HTTP_REF_BYTES) {
-      throw new Error(`参考文件过大 (${Math.round(st.size / 1048576)} MB)，常驻 HTTP 模式上限 96 MB，请改用 CLI 模式`);
+  _formatResidentRef(r) {
+    let spec = String(r.path || '').trim();
+    if (!spec) return '';
+    if (!fs.existsSync(spec)) throw new Error(`参考文件不存在: ${spec}`);
+    if (r.size !== undefined && r.size !== null && String(r.size).trim()) {
+      spec += ':' + String(r.size).trim();
     }
-    const buf = fs.readFileSync(fp);
-    return `data:${mediaMime(fp)};base64,${buf.toString('base64')}`;
+    if (r.window !== undefined && r.window !== null && String(r.window).trim()) {
+      spec += ':w' + String(r.window).trim();
+    }
+    if (r.promptOnly) spec += ':prompt';
+    return spec;
   }
 
   _extractStartupEngineArgs(args) {
@@ -1041,11 +1237,94 @@ class JobManager extends EventEmitter {
     return path.join(cfg.OUTPUT_DIR, `${stamp}_${job.scenario || 'render'}${defaultExt}`);
   }
 
+  async _fetchResidentPreview(job, videoId, previewSeq) {
+    try {
+      const resp = await this._residentRequest('GET', `/v1/videos/${encodeURIComponent(videoId)}/preview`, null, {
+        raw: true,
+        timeoutMs: 5000,
+      });
+      if (resp.status !== 200 || !resp.buf || !resp.buf.length) return;
+      const step = parseInt(resp.headers['x-tela-preview-step'], 10);
+      const steps = parseInt(resp.headers['x-tela-preview-steps'], 10);
+      if (Number.isFinite(step) && step > 0) job.state.step = step;
+      if (Number.isFinite(steps) && steps > 0) job.state.totalSteps = steps;
+      const payload = {
+        id: job.id,
+        seq: previewSeq || Date.now(),
+        dataUrl: 'data:image/png;base64,' + resp.buf.toString('base64'),
+      };
+      job._preview = payload;
+      this._broadcast(job, 'job:preview', payload);
+    } catch (_) { /* 预览帧拉取失败不影响主渲染 */ }
+  }
+
+  _streamResidentEvents(job, videoId, onProgressObj) {
+    const port = this.resident.port;
+    return new Promise((resolve) => {
+      let settled = false;
+      const done = (res) => {
+        if (settled) return;
+        settled = true;
+        job._residentReq = null;
+        resolve(res);
+      };
+      const req = http.request({
+        host: '127.0.0.1',
+        port,
+        path: `/v1/videos/${encodeURIComponent(videoId)}/events`,
+        method: 'GET',
+        headers: { Accept: 'text/event-stream' },
+      }, (res) => {
+        if (res.statusCode !== 200) {
+          res.resume();
+          return done({ supported: false, final: null });
+        }
+        let buf = '';
+        let curEvent = 'message';
+        let curData = [];
+        const flush = () => {
+          if (!curData.length) return;
+          const raw = curData.join('\n');
+          curData = [];
+          try {
+            const obj = JSON.parse(raw);
+            onProgressObj(obj);
+            if (curEvent === 'completed' || curEvent === 'failed' || obj.status === 'completed' || obj.status === 'failed' || obj.status === 'cancelled') {
+              res.destroy();
+              done({ supported: true, final: obj });
+            }
+          } catch (_) { /* 忽略非 JSON 心跳 */ }
+          curEvent = 'message';
+        };
+        res.setEncoding('utf8');
+        res.on('data', (chunk) => {
+          buf += chunk;
+          const lines = buf.split(/\r?\n/);
+          buf = lines.pop() || '';
+          for (const line of lines) {
+            if (line === '') { flush(); continue; }
+            if (line.startsWith(':')) continue;
+            if (line.startsWith('event:')) curEvent = line.slice(6).trim();
+            else if (line.startsWith('data:')) curData.push(line.slice(5).trimStart());
+          }
+        });
+        res.on('end', () => { flush(); done({ supported: true, final: null }); });
+        res.on('error', () => done({ supported: true, final: null }));
+      });
+      job._residentReq = req;
+      req.on('error', () => done({ supported: false, final: null }));
+      req.end();
+    });
+  }
+
   async _runResident(job) {
     try {
       const f = job.form || {};
-      if (!f.prompt && f.scenario !== 'upscale') throw new Error('常驻推理需要 prompt');
-      if (f.shots && f.shots.length) throw new Error('多镜头 --shots 仅支持 CLI 进程模式');
+      const hasShots = Array.isArray(f.shots) && f.shots.length > 0;
+      if (!f.prompt && !hasShots && f.scenario !== 'upscale') throw new Error('常驻推理需要 prompt');
+      if (hasShots && job._capabilities && job._capabilities.serveShots === false) {
+        throw new Error('当前 tela 版本常驻服务不支持 --shots 多镜头，请升级至 v0.5.26+ 或切换至 CLI 模式');
+      }
 
       const engineArgs = this._extractStartupEngineArgs(job.args || []);
       this._log(job, '检查/启动常驻推理服务 (tela serve)…', 'cmd');
@@ -1059,7 +1338,7 @@ class JobManager extends EventEmitter {
       if (job._cancelRequested) return;
 
       const framesNum = Number(f.frames);
-      const isStill = framesNum === 1 || /\.(png|jpe?g|webp)$/i.test(f.outputExt || f.outputPath || '');
+      const isStill = !hasShots && (framesNum === 1 || /\.(png|jpe?g|webp)$/i.test(f.outputExt || f.outputPath || ''));
       const options = this._buildResidentOptions(job.args || []);
       const onReq = (req) => { job._residentReq = req; };
       const onDone = () => { job._residentReq = null; };
@@ -1142,21 +1421,38 @@ class JobManager extends EventEmitter {
         return;
       }
 
-      // ── 异步视频路径：POST /v1/videos + 轮询 + /content + DELETE ──
+      // ── 异步视频路径：POST /v1/videos + SSE/轮询 + 实时预览帧 + /content + DELETE ──
       const outFile = this._resolveOutputFile(job, f.outputExt || '.mp4');
-      const body = { prompt: f.prompt || '' };
+      const body = {};
+      if (hasShots) {
+        body.shots = f.shots;
+      } else {
+        body.prompt = f.prompt || '';
+      }
       if (f.size) body.size = String(f.size);
       if (Number.isFinite(framesNum) && framesNum > 0) body.frames = framesNum;
       if (f.seed !== undefined && f.seed !== '' && Number.isFinite(Number(f.seed))) body.seed = Number(f.seed);
       if (f.cfg !== undefined && f.cfg !== '' && Number.isFinite(Number(f.cfg))) body.cfg = Number(f.cfg);
       if (f.steps !== undefined && f.steps !== '' && Number.isFinite(Number(f.steps))) body.steps = Number(f.steps);
-      if (f.audio && !f.audio.includes(':')) body.audio = String(f.audio);
+      if (f.audio === 'custom' && f.audioPath) {
+        body.audio = f.audioWindow ? `${f.audioPath}:${f.audioWindow}` : String(f.audioPath);
+      } else if (f.audio === 'forced') {
+        body.audio = f.audioWindow ? `forced:${f.audioWindow}` : 'forced';
+      } else if (f.audio && f.audio !== 'custom') {
+        body.audio = String(f.audio);
+      }
       if (Array.isArray(f.refs) && f.refs.length) {
-        body.refs = f.refs.filter((r) => r && r.path).map((r) => this._fileToDataUri(r.path));
+        body.refs = f.refs.filter((r) => r && r.path).map((r) => this._formatResidentRef(r)).filter(Boolean);
+      }
+      const reqPreview = f.previewMode ? String(f.previewMode).trim() : 'on';
+      if (['on', 'auto', 'linear', 'vae'].includes(reqPreview)) {
+        body.preview = reqPreview;
+      } else if (reqPreview === 'off') {
+        body.preview = 'off';
       }
       if (options.length) body.options = options;
 
-      this._log(job, `常驻服务就绪 (127.0.0.1:${this.resident.port})，提交 POST /v1/videos…`, 'info');
+      this._log(job, `常驻服务就绪 (127.0.0.1:${this.resident.port})，提交 POST /v1/videos${hasShots ? ` (${f.shots.length} 镜头)` : ''}…`, 'info');
       const submitResp = await this._residentRequest('POST', '/v1/videos', body, { timeoutMs: 30000, onReq, onDone });
       if (submitResp.status < 200 || submitResp.status >= 300 || !submitResp.json || !submitResp.json.id) {
         const msg = (submitResp.json && (submitResp.json.error?.message || submitResp.json.error)) || submitResp.text.slice(0, 300);
@@ -1166,7 +1462,7 @@ class JobManager extends EventEmitter {
 
       const videoId = submitResp.json.id;
       job._residentVideoId = videoId;
-      this._log(job, `已入队常驻任务 ${videoId}，开始轮询进度…`, 'info');
+      this._log(job, `已入队常驻任务 ${videoId}，订阅进度与实时预览…`, 'info');
 
       if (job._cancelRequested) {
         await this._residentRequest('DELETE', `/v1/videos/${encodeURIComponent(videoId)}`, null, { timeoutMs: 5000 }).catch(() => {});
@@ -1176,18 +1472,11 @@ class JobManager extends EventEmitter {
 
       let lastPct = -1;
       let lastPhase = '';
-      while (!job._cancelRequested) {
-        const stResp = await this._residentRequest('GET', `/v1/videos/${encodeURIComponent(videoId)}`, null, {
-          timeoutMs: 10000,
-          onReq,
-          onDone,
-        });
-        if (job._cancelRequested) break;
-        if (stResp.status < 200 || stResp.status >= 300 || !stResp.json) {
-          this._finish(job, 1, `查询任务状态失败 (HTTP ${stResp.status})`);
-          break;
-        }
-        const st = stResp.json;
+      let lastPreviewSeq = 0;
+      let previewFetching = false;
+
+      const applyVideoStatus = (st) => {
+        if (!st || typeof st !== 'object') return;
         const pct = Math.max(0, Math.min(100, Math.round(Number(st.progress) || 0)));
         if (typeof st.elapsed_s === 'number') job.state.elapsedSec = st.elapsed_s;
 
@@ -1204,59 +1493,89 @@ class JobManager extends EventEmitter {
           this._broadcast(job, 'job:state', { id: job.id, state: job.state, progress: job.progress, phase: job.phase });
         }
 
-        if (st.status === 'completed') {
-          if (st.tela) {
-            job.state.stages = {
-              encode: st.tela.encode_ms,
-              sample: st.tela.dit_ms,
-              decode: st.tela.decode_ms,
-            };
-            job.state.result = {
-              totalSec: (st.tela.wall_ms || 0) / 1000,
-              encodeSec: (st.tela.encode_ms || 0) / 1000,
-              ditSec: (st.tela.dit_ms || 0) / 1000,
-              decodeSec: (st.tela.decode_ms || 0) / 1000,
-            };
-            job.state.totalSec = (st.tela.wall_ms || 0) / 1000;
+        if (st.status === 'in_progress' && st.preview_available && !previewFetching) {
+          const seq = Number(st.preview_seq) || (lastPreviewSeq + 1);
+          if (seq !== lastPreviewSeq) {
+            lastPreviewSeq = seq;
+            previewFetching = true;
+            this._fetchResidentPreview(job, videoId, seq).finally(() => { previewFetching = false; });
           }
-          this._log(job, `常驻推理完成 (${st.elapsed_s ?? '?'} s)，正在拉取成片…`, 'info');
-          const contentResp = await this._residentRequest('GET', `/v1/videos/${encodeURIComponent(videoId)}/content`, null, {
-            raw: true,
-            timeoutMs: 120000,
-            onReq,
-            onDone,
-          });
-          if (contentResp.status < 200 || contentResp.status >= 300 || !contentResp.buf || !contentResp.buf.length) {
-            this._finish(job, 1, `拉取成片失败 (HTTP ${contentResp.status})`);
-            break;
-          }
+        }
+      };
+
+      // 优先使用 v0.5.26+ SSE 流 GET /v1/videos/{id}/events；断开或不支持时平滑回退轮询
+      let finalSt = null;
+      const sseRes = await this._streamResidentEvents(job, videoId, applyVideoStatus);
+      if (sseRes.final) finalSt = sseRes.final;
+
+      while (!finalSt && !job._cancelRequested) {
+        const stResp = await this._residentRequest('GET', `/v1/videos/${encodeURIComponent(videoId)}`, null, {
+          timeoutMs: 10000,
+          onReq,
+          onDone,
+        });
+        if (job._cancelRequested) break;
+        if (stResp.status < 200 || stResp.status >= 300 || !stResp.json) {
+          this._finish(job, 1, `查询任务状态失败 (HTTP ${stResp.status})`);
+          break;
+        }
+        const st = stResp.json;
+        applyVideoStatus(st);
+        if (st.status === 'completed' || st.status === 'failed' || st.status === 'cancelled') {
+          finalSt = st;
+          break;
+        }
+        await new Promise((resolve) => {
+          const timer = setTimeout(() => { job._pollAbort = null; resolve(); }, 600);
+          job._pollAbort = () => { clearTimeout(timer); job._pollAbort = null; resolve(); };
+        });
+      }
+
+      if (job._cancelRequested) {
+        if (job.status === 'running') this._finishCancelled(job, '任务已取消');
+        return;
+      }
+
+      if (finalSt && finalSt.status === 'completed') {
+        if (finalSt.tela) {
+          job.state.stages = {
+            encode: finalSt.tela.encode_ms,
+            sample: finalSt.tela.dit_ms,
+            decode: finalSt.tela.decode_ms,
+          };
+          job.state.result = {
+            totalSec: (finalSt.tela.wall_ms || 0) / 1000,
+            encodeSec: (finalSt.tela.encode_ms || 0) / 1000,
+            ditSec: (finalSt.tela.dit_ms || 0) / 1000,
+            decodeSec: (finalSt.tela.decode_ms || 0) / 1000,
+          };
+          job.state.totalSec = (finalSt.tela.wall_ms || 0) / 1000;
+        }
+        this._log(job, `常驻推理完成 (${finalSt.elapsed_s ?? '?'} s)，正在拉取成片…`, 'info');
+        const contentResp = await this._residentRequest('GET', `/v1/videos/${encodeURIComponent(videoId)}/content`, null, {
+          raw: true,
+          timeoutMs: 120000,
+          onReq,
+          onDone,
+        });
+        if (contentResp.status < 200 || contentResp.status >= 300 || !contentResp.buf || !contentResp.buf.length) {
+          this._finish(job, 1, `拉取成片失败 (HTTP ${contentResp.status})`);
+        } else {
           cfg.atomicWriteFileSync(outFile, contentResp.buf);
           job.outputPath = outFile;
           job.outputUrl = this._toUrl(outFile);
           this._log(job, `成片已落盘: ${outFile} (${contentResp.buf.length} 字节)`, 'ok');
           await this._residentRequest('DELETE', `/v1/videos/${encodeURIComponent(videoId)}`, null, { timeoutMs: 5000 }).catch(() => {});
           this._finish(job, 0);
-          break;
         }
-
-        if (st.status === 'failed' || st.status === 'cancelled') {
-          const errMsg = (st.error && (st.error.message || JSON.stringify(st.error))) || `服务端状态 ${st.status}`;
-          await this._residentRequest('DELETE', `/v1/videos/${encodeURIComponent(videoId)}`, null, { timeoutMs: 5000 }).catch(() => {});
-          if (st.status === 'cancelled' || job._cancelRequested) {
-            this._finishCancelled(job, '任务已取消');
-          } else {
-            this._finish(job, 1, `常驻渲染失败: ${errMsg}`);
-          }
-          break;
+      } else if (finalSt && (finalSt.status === 'failed' || finalSt.status === 'cancelled')) {
+        const errMsg = (finalSt.error && (finalSt.error.message || JSON.stringify(finalSt.error))) || `服务端状态 ${finalSt.status}`;
+        await this._residentRequest('DELETE', `/v1/videos/${encodeURIComponent(videoId)}`, null, { timeoutMs: 5000 }).catch(() => {});
+        if (finalSt.status === 'cancelled' || job._cancelRequested) {
+          this._finishCancelled(job, '任务已取消');
+        } else {
+          this._finish(job, 1, `常驻渲染失败: ${errMsg}`);
         }
-
-        await new Promise((resolve) => {
-          const timer = setTimeout(() => { job._pollAbort = null; resolve(); }, 600);
-          job._pollAbort = () => { clearTimeout(timer); job._pollAbort = null; resolve(); };
-        });
-      }
-      if (job._cancelRequested && job.status === 'running') {
-        this._finishCancelled(job, '任务已取消');
       }
     } catch (e) {
       if (job._cancelRequested) {
@@ -1384,7 +1703,9 @@ class JobManager extends EventEmitter {
     else if (job.phase === 'ready') p = 12;
     else if (job.phase === 'encode') p = 20;
     else if (job.phase === 'sampling') {
-      if (step && total) p = 25 + Math.round((step / total) * 60);
+      const sp = job._selfLiftProgress;
+      if (sp && sp.step && sp.total) p = 25 + Math.round((sp.step / sp.total) * 60);
+      else if (step && total) p = 25 + Math.round((step / total) * 60);
       else p = Math.max(p, 30);
     } else if (job.phase === 'decode') p = Math.max(p, 88);
     else if (job.phase === 'done') p = 100;
@@ -1406,16 +1727,26 @@ class JobManager extends EventEmitter {
       if (!job.outputPath && job.form.outputPath) {
         job.outputPath = job.form.outputPath;
         job.outputUrl = this._toUrl(job.outputPath);
+      } else if (!job.outputPath && kind === 'decode' && job.form.output) {
+        job.outputPath = job.form.output;
+        job.outputUrl = this._toUrl(job.outputPath);
       } else if (!job.outputPath && kind === 'quantize' && job.form.output) {
         job.outputPath = job.form.output;
       }
-      if (kind === 'refmod' || kind === 'quantize') {
+      if (job.outputPath && /\.safetensors$/i.test(String(job.outputPath))) {
+        const previewPath = String(job.outputPath).replace(/\.safetensors$/i, '_preview.mp4');
+        if (fs.existsSync(previewPath)) {
+          job.previewUrl = this._toUrl(previewPath);
+        }
+      }
+      if (kind === 'refmod' || kind === 'quantize' || kind === 'pull') {
         this.emit('asset:changed', kind);
       }
       this._log(job, `完成，用时 ${((job.finishedAt - job.startedAt) / 1000).toFixed(1)} s`, 'ok');
     } else {
       job.status = 'failed';
       job.phase = 'failed';
+      job._preview = null;
       this._log(job, reason || `失败，退出码 ${code}`, 'error');
     }
     this._broadcast(job, 'job:update', this.summary(job));

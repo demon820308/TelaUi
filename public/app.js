@@ -252,9 +252,15 @@ function saveDraft(skipRemote) {
   } catch (e) { /* 忽略 */ }
 }
 
+const HW_STICKY_KEYS = ['spillDir', 'ramBudget', 'preloadCodecs', 'gpuLimit', 'refinerResidency', 'device'];
+
 function applySnapshot(d, skipRemoteDraft, opts) {
   if (!d || !d.form) return false;
   const isBuiltin = !!(opts && opts.builtin);
+  const keepHw = {};
+  for (const k of HW_STICKY_KEYS) {
+    if (S.form[k] !== undefined && S.form[k] !== '') keepHw[k] = S.form[k];
+  }
   const keepPrompt = d.form.prompt === undefined ? S.form.prompt : undefined;
   const keepNeg = d.form.promptNeg === undefined ? S.form.promptNeg : undefined;
   const isVideoScn = d.scenario !== 'still' && d.scenario !== 'upscale';
@@ -286,10 +292,12 @@ function applySnapshot(d, skipRemoteDraft, opts) {
     };
   }
   syncEngineUI();
-  $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === S.scenario));
-  const scn = S.schema.scenarios.find((s) => s.id === S.scenario);
-  if (scn) $('#scenarioDesc').textContent = scn.hint || scn.desc;
+  const scnSel = $('#scenarioSelect');
+  if (scnSel) scnSel.value = S.scenario;
   S.form = { ...S.form, ...d.form };
+  for (const k of HW_STICKY_KEYS) {
+    if ((d.form[k] === undefined || d.form[k] === '') && keepHw[k] !== undefined) S.form[k] = keepHw[k];
+  }
   if (keepPrompt !== undefined && S.scenario !== 'storyboard') S.form.prompt = keepPrompt;
   if (keepNeg !== undefined) S.form.promptNeg = keepNeg;
   if (keepSize) S.form.size = keepSize;
@@ -381,40 +389,29 @@ function snapFrames(sec) {
 // 场景
 // ─────────────────────────────────────────────────────────
 const SCN_PRIMARY = [
-  { id: 't2v', label: '文生视频', sub: 'Text to Video' },
-  { id: 'keyframe', label: '首尾帧', sub: 'First / Last Frame' },
-  { id: 'i2v', label: '参考生成', sub: 'Reference to Video' },
+  { id: 't2v', label: '文生视频' },
+  { id: 'keyframe', label: '首尾帧' },
+  { id: 'i2v', label: '参考生成' },
 ];
 
 function renderScenarios() {
-  const grid = $('#scenarioGrid');
+  const sel = $('#scenarioSelect');
+  if (!sel) return;
   const primaryIds = new Set(SCN_PRIMARY.map((x) => x.id));
-  const others = S.schema.scenarios.filter((s) => !primaryIds.has(s.id));
-
-  grid.innerHTML = SCN_PRIMARY.map((p) => {
-    const s = S.schema.scenarios.find((x) => x.id === p.id);
-    return `<button type="button" class="scn" data-scn="${esc(p.id)}" title="${esc(s ? s.desc : '')}">
-      <b>${esc(p.label)}</b><span>${esc(p.sub)}</span>
-    </button>`;
-  }).join('');
-
-  let sub = $('#scenarioSub');
-  if (!sub) {
-    sub = document.createElement('div');
-    sub.id = 'scenarioSub';
-    sub.className = 'mode-sub';
-    grid.after(sub);
-  }
-  sub.innerHTML = others.map((s) =>
-    `<button type="button" class="scn-pill" data-scn="${esc(s.id)}" title="${esc(s.desc)}">${esc(s.label)}</button>`
+  const ordered = [
+    ...SCN_PRIMARY.map((p) => {
+      const s = S.schema.scenarios.find((x) => x.id === p.id);
+      return { id: p.id, label: p.label, desc: s ? s.desc : '' };
+    }),
+    ...S.schema.scenarios
+      .filter((s) => !primaryIds.has(s.id))
+      .map((s) => ({ id: s.id, label: s.label, desc: s.desc || '' })),
+  ];
+  sel.innerHTML = ordered.map((s) =>
+    `<option value="${esc(s.id)}" title="${esc(s.desc)}">${esc(s.label)}</option>`
   ).join('');
-
-  const onClick = (e) => {
-    const b = e.target.closest('[data-scn]');
-    if (b) applyScenario(b.dataset.scn, false);
-  };
-  grid.addEventListener('click', onClick);
-  sub.addEventListener('click', onClick);
+  sel.value = S.scenario;
+  sel.onchange = () => applyScenario(sel.value, false);
 }
 
 function autoSelectTextEncoder() {
@@ -446,13 +443,19 @@ function applyScenario(id, first, skipSave) {
     frames: keepVideoLayout ? S.form.frames : undefined,
     resCalc: keepVideoLayout ? { ...S.resCalc } : undefined,
     targetDur: keepVideoLayout ? S.targetDur : undefined,
+    hw: Object.fromEntries(HW_STICKY_KEYS.filter((k) => S.form[k] !== undefined && S.form[k] !== '').map((k) => [k, S.form[k]])),
   } : null;
   S.scenario = scn.id;
   S.scheduleMode = '';
+  if (!first) {
+    S.activeTemplateId = null;
+    S.activeTemplateName = '';
+    syncActiveTplUI();
+  }
   if (!first && scn.id === 'upscale') S.openGroups.upscale = true;
 
-  $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === scn.id));
-  $('#scenarioDesc').textContent = scn.hint || scn.desc;
+  const scnSel = $('#scenarioSelect');
+  if (scnSel) scnSel.value = scn.id;
 
   S.form = {};
   for (const [k, def] of Object.entries(S.schema.params)) {
@@ -465,6 +468,7 @@ function applyScenario(id, first, skipSave) {
     if (prev.seed !== undefined && prev.seed !== '') S.form.seed = prev.seed;
     if (prev.size) S.form.size = prev.size;
     if (prev.frames !== undefined) S.form.frames = prev.frames;
+    if (prev.hw) Object.assign(S.form, prev.hw);
   }
   if (scn.id === 'storyboard') {
     S.form.prompt = '';
@@ -474,10 +478,11 @@ function applyScenario(id, first, skipSave) {
         { prompt: '', seconds: '3', frames: '', seed: '', chain: true },
       ];
     }
-    if (!first && S.engineMode === 'resident') {
+    const serveShotsSupported = !!(S.status && S.status.capabilities && S.status.capabilities.serveShots);
+    if (!first && S.engineMode === 'resident' && !serveShotsSupported) {
       S.engineMode = 'hud';
       syncEngineUI();
-      toast('多镜头故事板仅支持 CLI，已自动切换为 HUD 进程', 'info');
+      toast('当前 tela 版本常驻模式不支持多镜头，已自动切换为 HUD 进程', 'info');
     }
   }
 
@@ -513,17 +518,19 @@ function applyScenario(id, first, skipSave) {
 // ─────────────────────────────────────────────────────────
 // 左侧表单渲染（核心参数直达 + 高级参数折叠）
 // ─────────────────────────────────────────────────────────
-const CORE_KEYS = new Set(['input', 'checkpoint', 'prompt', 'size', 'frames', 'seed', 'audio']);
+const CORE_KEYS = new Set(['input', 'checkpoint', 'prompt', 'size', 'frames', 'seed', 'audio', 'audioPath']);
 
 function renderForm() {
   const form = $('#paramForm');
+  const createForm = $('#createForm');
   const scn = S.schema.scenarios.find((s) => s.id === S.scenario);
   const hidden = new Set(scn ? scn.hide : []);
   const parts = [];
+  const createParts = [];
 
   // 1. 超分输入
   if (S.scenario === 'upscale') {
-    parts.push(renderField('input', S.schema.params.input));
+    createParts.push(renderField('input', S.schema.params.input));
   }
 
   // 2. 主模型 & 文本编码器
@@ -532,23 +539,18 @@ function renderForm() {
     parts.push(renderField('textEncoder', S.schema.params.textEncoder));
   }
 
-  // 3. 参考素材、RefMod 与续写
+  // 3. 左侧创作面板：参考素材（高频）
   const caps = (S.schema && S.schema.capabilities) || {};
   if (!hidden.has('refs')) {
-    parts.push(renderRefsSection());
-    parts.push(renderRefmodsSection());
-    if (caps.extend) parts.push(renderExtendsSection());
-  } else {
-    if (S.refmods.length > 0) parts.push(renderRefmodsSection());
-    if (caps.extend && S.extends.length > 0) parts.push(renderExtendsSection());
+    createParts.push(renderRefsSection());
   }
 
-  // 4. 提示词 或 多镜头分镜编排
+  // 4. 右侧创作面板：提示词 或 多镜头分镜编排
   if (S.scenario === 'storyboard') {
-    parts.push(renderShotsInline());
+    createParts.push(renderShotsInline());
   } else if (!hidden.has('prompt')) {
     if (S.form.shotsPath) {
-      parts.push(`
+      createParts.push(`
         <div class="shots-banner">
           <div>
             <b>已挂载多镜头故事板</b>
@@ -557,25 +559,43 @@ function renderForm() {
           <button type="button" class="btn ghost sm" id="btnClearShotsPath">解除挂载</button>
         </div>`);
     } else {
-      parts.push(renderField('prompt', S.schema.params.prompt));
+      createParts.push(renderField('prompt', S.schema.params.prompt));
     }
   }
 
-  // 5. 分辨率与时长（直观计算器）
-  if (S.scenario !== 'upscale') {
-    parts.push(renderResAndDurSection());
+  // 4.5 右侧创作面板：反向提示词折叠区
+  if (!hidden.has('prompt')) {
+    const negField = renderField('promptNeg', S.schema.params.promptNeg);
+    const hasNeg = !!(S.form.promptNeg && String(S.form.promptNeg).trim());
+    createParts.push(`
+      <details class="group" ${hasNeg ? 'open' : ''} data-group="prompt_neg">
+        <summary>反向提示词 <span>Negative</span></summary>
+        <div class="group-body">${negField}</div>
+      </details>`);
   }
 
-  // 6. 种子 + 音频 并排（超分模式仅显示种子，relayvsr 不支持 --audio）
-  if (S.scenario === 'upscale') {
-    parts.push(renderField('seed', S.schema.params.seed));
+  // 4.6 左侧创作面板：音频设置（超分模式 relayvsr 不支持 --audio）
+  // 音频条件附加项放在主区之外，避免展开时挤压上方正向提示词框高度
+  const createExtraParts = [];
+  if (S.scenario !== 'upscale') {
+    createParts.push(renderField('audio', S.schema.params.audio));
+    createExtraParts.push(renderField('audioPath', S.schema.params.audioPath));
+    createExtraParts.push(renderField('audioWindow', S.schema.params.audioWindow));
+  }
+
+  if (!createParts.length) {
+    createParts.push('<div class="create-empty-hint">当前模式无需提示词与参考素材，请在右侧设置参数后点击下方开始生成。</div>');
+  }
+
+  // 5. 分辨率与（时长 + 种子）并排
+  if (S.scenario !== 'upscale') {
+    parts.push(renderResAndDurSection());
   } else {
-    parts.push(`<div class="row-2">${renderField('seed', S.schema.params.seed)}${renderField('audio', S.schema.params.audio)}</div>`);
-    parts.push(renderField('audioPath', S.schema.params.audioPath));
-    parts.push(renderField('audioWindow', S.schema.params.audioWindow));
+    parts.push(renderField('seed', S.schema.params.seed));
   }
 
   // 7. 模型与采样（2 列精度/显存 + 3 列采样器/CFG/Shift）
+  let advModelHtml = '';
   if (!hidden.has('sampling') || !hidden.has('model')) {
     const ditOpts = (S.schema.quantParts && S.schema.quantParts.dit) || [];
     const precHtml = `
@@ -601,7 +621,6 @@ function renderForm() {
     const guidanceFields = !hidden.has('sampling')
       ? `${renderField('guidance', S.schema.params.guidance)}${renderField('slg', S.schema.params.slg)}`
       : '';
-    const negField = !hidden.has('prompt') ? renderField('promptNeg', S.schema.params.promptNeg) : '';
 
     const isTela = S.accelMode !== 'normal';
     parts.push(`
@@ -610,13 +629,18 @@ function renderForm() {
         <div class="group-body">${topRow}${sampRow}${loraInline}</div>
       </details>`);
 
-    if (negField || extraModel || guidanceFields) {
-      parts.push(`
+    if (extraModel || guidanceFields) {
+      advModelHtml = `
         <details class="group" data-group="adv_model">
-          <summary>高级模型与提示词 <span>Advanced</span></summary>
-          <div class="group-body">${negField}${guidanceFields}${extraModel}</div>
-        </details>`);
+          <summary>高级模型与引导 <span>Advanced</span></summary>
+          <div class="group-body">${guidanceFields}${extraModel}</div>
+        </details>`;
     }
+  }
+
+  // 7.5 独立「二次采样」折叠组（SelfLift 分段 / RefVSR 重绘 / 停步导出 Latent）
+  if (!hidden.has('secondpass') && S.scenario !== 'upscale' && (caps.latentUpscaler || caps.stopAfterStep)) {
+    parts.push(renderSecondPassSection(caps));
   }
 
   // 8. 推理加速（Tela 模式 vs 常规模式互斥切换 + 共用显存/硬件资源）
@@ -679,10 +703,25 @@ function renderForm() {
       </details>`);
   }
 
+  // 8.2 低频进阶折叠组（高级模型与引导 / 进阶参考与续写）
+  if (advModelHtml) parts.push(advModelHtml);
+  const refmodExtParts = [];
+  if (!hidden.has('refs') || S.refmods.length > 0) refmodExtParts.push(renderRefmodsSection());
+  if (caps.extend && (!hidden.has('refs') || S.extends.length > 0)) refmodExtParts.push(renderExtendsSection());
+  if (refmodExtParts.length) {
+    const hasAdvRef = S.refmods.length > 0 || S.extends.length > 0;
+    parts.push(`
+      <details class="group" ${hasAdvRef ? 'open' : ''} data-group="adv_refmod">
+        <summary>进阶参考与续写 <span>RefMod / Extend</span></summary>
+        <div class="group-body">${refmodExtParts.join('')}</div>
+      </details>`);
+  }
+
   if (!hidden.has('window')) {
     const winOn = !!(S.manualWindow || Number(S.form.windowFrames) > 0);
+    const hasPna = !!(caps.prefixNoiseAug && Number(S.form.prefixNoiseAug) > 0);
     parts.push(`
-      <details class="group" ${winOn ? 'open' : ''} data-group="window">
+      <details class="group" ${(winOn || hasPna) ? 'open' : ''} data-group="window">
         <summary>长视频分窗 <span>Context Window</span></summary>
         <div class="group-body">
           <div class="accel-pills">
@@ -693,12 +732,13 @@ function renderForm() {
             <div class="row-2">${renderField('windowFrames', S.schema.params.windowFrames, true)}${renderField('windowOverlap', S.schema.params.windowOverlap, true)}</div>
             <div class="row-2">${renderField('windowBlend', S.schema.params.windowBlend, true)}${renderField('windowRope', S.schema.params.windowRope, true)}</div>
           ` : ''}
+          ${caps.prefixNoiseAug ? renderField('prefixNoiseAug', S.schema.params.prefixNoiseAug) : ''}
         </div>
       </details>`);
   }
 
   for (const g of S.schema.groups) {
-    if (hidden.has(g.id) || ['prompt', 'basic', 'model', 'refs', 'sampling', 'perf', 'lora', 'window'].includes(g.id)) continue;
+    if (hidden.has(g.id) || ['prompt', 'basic', 'model', 'refs', 'sampling', 'secondpass', 'perf', 'lora', 'window'].includes(g.id)) continue;
     const fields = Object.entries(S.schema.params).filter(([, d]) => d.group === g.id);
     if (!fields.length) continue;
     const defOpen = g.id === 'upscale' && S.scenario === 'upscale';
@@ -712,7 +752,10 @@ function renderForm() {
   if (S.scenario !== 'upscale') parts.push(renderQuantSection());
 
   form.innerHTML = parts.join('');
-  $$('#paramForm details[data-group]').forEach((det) => {
+  if (createForm) {
+    createForm.innerHTML = `<div class="create-primary">${createParts.join('')}</div>${createExtraParts.join('')}`;
+  }
+  $$('#paramForm details[data-group], #createForm details[data-group]').forEach((det) => {
     const g = det.dataset.group;
     if (Object.prototype.hasOwnProperty.call(S.openGroups, g)) {
       det.open = !!S.openGroups[g];
@@ -722,10 +765,301 @@ function renderForm() {
   applyShowIf();
 }
 
+function getLatentUpscaleModels() {
+  const assets = (S.status && S.status.assets) || {};
+  if (Array.isArray(assets.latentUpscaleModels)) return assets.latentUpscaleModels;
+  return (assets.upscaleModels || []).filter((m) => !/seedvr2/i.test(String(m.path || m.file || '')));
+}
+
+function getCurrentTotalSteps() {
+  if (S.form.knots) {
+    const pts = String(S.form.knots).split(',').map((x) => x.trim()).filter(Boolean);
+    if (pts.length >= 2) return pts.length - 1;
+  }
+  const st = Number(S.form.steps);
+  if (Number.isFinite(st) && st >= 1) return Math.round(st);
+  return 0;
+}
+
+function defaultSelfLiftSplit(total) {
+  const n = Math.round(Number(total));
+  if (!Number.isFinite(n) || n < 2) return [4, 2];
+  if (n === 2) return [1, 1];
+  return [n - 2, 2];
+}
+
+function syncSelfLiftSplitToTotal() {
+  if (inferSecondPassMode() !== 'selflift') return;
+  const total = getCurrentTotalSteps();
+  if (total < 2) return;
+  const [s1, s2] = defaultSelfLiftSplit(total);
+  const spec = String(S.form.latentUpscalerSpec || '');
+  if (/(?:^|:)\d+\+\d+(?=$|:)/.test(spec)) {
+    S.form.latentUpscalerSpec = spec.replace(/(^|:)\d+\+\d+(?=$|:)/, `$1${s1}+${s2}`);
+  } else {
+    S.form.latentUpscalerSpec = `:${s1}+${s2}${spec ? (spec.startsWith(':') ? spec : ':' + spec) : ''}`;
+  }
+  if ($('#sp_s1')) $('#sp_s1').value = String(s1);
+  if ($('#sp_s2')) $('#sp_s2').value = String(s2);
+}
+
+function parseLatentSpec(spec) {
+  const s = String(spec || '').trim();
+  const [defS1, defS2] = defaultSelfLiftSplit(getCurrentTotalSteps());
+  const res = { s1: String(defS1), s2: String(defS2), denoise: '0.5', steps: '2', split: '', sampler: '', sparkWarmup: '', size: '', scale: '' };
+  const splitM = s.match(/(?:^|:)(\d+)\+(\d+)(?=$|:)/);
+  if (splitM) { res.s1 = splitM[1]; res.s2 = splitM[2]; }
+  const dm = s.match(/(?:^|:)denoise=([^:]+)/i);
+  if (dm) res.denoise = dm[1];
+  const st = s.match(/(?:^|:)steps=([^:]+)/i);
+  if (st) res.steps = st[1];
+  const sp = s.match(/(?:^|:)split=([^:]+)/i);
+  if (sp) res.split = sp[1];
+  const sm = s.match(/(?:^|:)sampler=([^:]+)/i);
+  if (sm) res.sampler = sm[1];
+  const sw = s.match(/(?:^|:)spark-warmup=([^:]+)/i);
+  if (sw) res.sparkWarmup = sw[1];
+  const sz = s.match(/(?:^|:)size=([^:]+)/i);
+  if (sz) res.size = sz[1];
+  const sc = s.match(/(?:^|:)x(\d+(?:\.\d+)?)(?=$|:)/i);
+  if (sc) res.scale = sc[1];
+  return res;
+}
+
+function inferSecondPassMode() {
+  if (S.form.stopAfterStep !== undefined && S.form.stopAfterStep !== '' && S.form.stopAfterStep !== null) {
+    return 'stop_step';
+  }
+  if (S.form.latentUpscaler) {
+    const spec = String(S.form.latentUpscalerSpec || '');
+    const head = String(S.form.latentUpscaler || '').trim().toLowerCase();
+    if (/(?:^|:)\d+\+\d+(?=$|:)/.test(spec)) return 'selflift';
+    if (head === 'none' || head === 'off' || /(?:^|:)denoise=[^:]+/i.test(spec)) return 'latent_refine';
+    return 'upscale_only';
+  }
+  return 'off';
+}
+
+function isSelectedRefvsrModel(curModel) {
+  if (!curModel || /^(none|off)$/i.test(curModel)) return false;
+  return getLatentUpscaleModels().some(
+    (m) => m.isRefvsr && (curModel === (m.file || m.name || m.path) || curModel === m.path || curModel.endsWith(m.file || ''))
+  );
+}
+
+function switchSecondPassMode(mode) {
+  const models = getLatentUpscaleModels();
+  const defModel = (models.find((m) => /3d_conv|selflift/i.test(m.file || m.name || '')) || models[0] || {}).file || '';
+  if (mode === 'off') {
+    S.form.latentUpscaler = '';
+    S.form.latentUpscalerSpec = '';
+    S.form.stopAfterStep = '';
+    S.form.stopPreview = false;
+  } else if (mode === 'selflift') {
+    S.form.stopAfterStep = '';
+    S.form.stopPreview = false;
+    S.form.resumeStep = '';
+    if (!S.form.latentUpscaler || /^(none|off)$/i.test(S.form.latentUpscaler)) S.form.latentUpscaler = defModel;
+    if (!/(?:^|:)\d+\+\d+(?=$|:)/.test(String(S.form.latentUpscalerSpec || ''))) {
+      const [s1, s2] = defaultSelfLiftSplit(getCurrentTotalSteps());
+      S.form.latentUpscalerSpec = `:${s1}+${s2}`;
+    }
+    const sm = String(S.form.latentUpscalerSpec || '').match(/(?:^|:)(\d+)\+(\d+)(?=$|:)/);
+    if (sm) {
+      if (S.form.knots) S.form.steps = '';
+      else S.form.steps = Number(sm[1]) + Number(sm[2]);
+    }
+  } else if (mode === 'latent_refine') {
+    S.form.stopAfterStep = '';
+    S.form.stopPreview = false;
+    S.form.resumeStep = '';
+    if (!S.form.latentUpscaler) S.form.latentUpscaler = defModel;
+    if (/(?:^|:)\d+\+\d+(?=$|:)/.test(String(S.form.latentUpscalerSpec || '')) || !/(?:^|:)denoise=/i.test(String(S.form.latentUpscalerSpec || ''))) {
+      S.form.latentUpscalerSpec = ':denoise=0.5:steps=2';
+    }
+  } else if (mode === 'upscale_only') {
+    S.form.stopAfterStep = '';
+    S.form.stopPreview = false;
+    S.form.resumeStep = '';
+    if (!S.form.latentUpscaler || /^(none|off)$/i.test(S.form.latentUpscaler)) S.form.latentUpscaler = defModel;
+    S.form.latentUpscalerSpec = ':x2';
+  } else if (mode === 'stop_step') {
+    S.form.latentUpscaler = '';
+    S.form.latentUpscalerSpec = '';
+    if (!S.form.stopAfterStep) S.form.stopAfterStep = 4;
+    if (S.form.stopPreview === undefined || S.form.stopPreview === null) S.form.stopPreview = true;
+  }
+  if (mode !== 'off') S.openGroups.secondpass = true;
+  renderForm();
+  schedulePreview();
+}
+
+function buildLatentSpecFromUI(mode) {
+  const val = (id) => ($(id) ? String($(id).value || '').trim() : '');
+  const parts = [];
+  if (mode === 'selflift') {
+    const [defS1, defS2] = defaultSelfLiftSplit(getCurrentTotalSteps());
+    const s1 = val('#sp_s1') || String(defS1);
+    const s2 = val('#sp_s2') || String(defS2);
+    const split = val('#sp_split');
+    parts.push(`${s1}+${s2}`);
+    if (split) parts.push(`split=${split}`);
+  } else if (mode === 'latent_refine') {
+    const denoise = val('#sp_denoise');
+    const steps = val('#sp_steps');
+    if (denoise) parts.push(`denoise=${denoise}`);
+    if (steps) parts.push(`steps=${steps}`);
+  }
+  const sameSize = /^(none|off)$/i.test(String(S.form.latentUpscaler || '').trim());
+  if (!sameSize) {
+    const size = val('#sp_size');
+    const scale = val('#sp_scale');
+    if (size) parts.push(`size=${size}`);
+    else if (scale) parts.push(`x${scale}`);
+    else if (mode === 'upscale_only') parts.push('x2');
+  }
+  if (mode === 'selflift' || mode === 'latent_refine') {
+    const sampler = val('#sp_sampler');
+    if (sampler) parts.push(`sampler=${sampler}`);
+    const sparkWarmup = val('#sp_spark_warmup');
+    if (sparkWarmup !== '') parts.push(`spark-warmup=${sparkWarmup}`);
+  }
+  return parts.length ? ':' + parts.join(':') : '';
+}
+
+function formatSpResInfo(mode, curModel, parsed) {
+  if (mode !== 'selflift' && mode !== 'latent_refine' && mode !== 'upscale_only') return '';
+  const szM = String(S.form.size || '736x1280').match(/^(\d+)x(\d+)$/i);
+  if (!szM) return '';
+  const w = Number(szM[1]);
+  const h = Number(szM[2]);
+  if (/^(none|off)$/i.test(String(curModel || '').trim())) {
+    return `实际执行：同尺寸原地重绘 ${w}x${h}（不加载放大权重）`;
+  }
+  const round32 = (v) => Math.max(32, Math.round(v / 32) * 32);
+  const stage2Label = mode === 'upscale_only' ? '仅放大输出' : '二采输出';
+  if (parsed.size) return `实际执行：一采 ${w}x${h} → ${stage2Label} ${parsed.size}`;
+  const sc = parsed.scale ? Number(parsed.scale) : 2;
+  const w2 = round32(w * sc);
+  const h2 = round32(h * sc);
+  return `实际执行：一采 ${w}x${h} → ${parsed.scale ? `约` : `默认 ×2`} ${stage2Label} ${w2}x${h2}`;
+}
+
+function updateSpResInfoEl() {
+  const el = $('#spResInfo');
+  if (!el) return;
+  el.textContent = formatSpResInfo(inferSecondPassMode(), String(S.form.latentUpscaler || ''), parseLatentSpec(S.form.latentUpscalerSpec));
+}
+
+function renderSecondPassSection(caps) {
+  const mode = inferSecondPassMode();
+  const isOpen = mode !== 'off' || !!S.openGroups.secondpass;
+  const models = getLatentUpscaleModels();
+  const curModel = String(S.form.latentUpscaler || '');
+  const sameSize = mode === 'latent_refine' && /^(none|off)$/i.test(curModel.trim());
+  const isRefvsr = isSelectedRefvsrModel(curModel);
+  const parsed = parseLatentSpec(S.form.latentUpscalerSpec);
+  const samplerOpts = ((S.schema && S.schema.params && S.schema.params.sampler && S.schema.params.sampler.options) || []);
+  const modelOptions = [
+    `<option value="">请选择 Latent 放大权重…</option>`,
+    ...(mode === 'latent_refine' ? [`<option value="none" ${sameSize ? 'selected' : ''}>none（同尺寸原地重绘，不加载权重）</option>`] : []),
+    ...models.map((m) => {
+      const v = m.file || m.name || m.path;
+      const sel = curModel && (curModel === v || curModel === m.path || curModel.endsWith(v)) ? 'selected' : '';
+      const badge = m.isRefvsr ? '（RefVSR 专用）' : '';
+      return `<option value="${esc(v)}" ${sel}>${esc(v.replace(/\.safetensors$/i, ''))}${badge}</option>`;
+    }),
+    curModel && !sameSize && !models.some((m) => curModel === (m.file || m.name || m.path) || curModel === m.path)
+      ? `<option value="${esc(curModel)}" selected>${esc(curModel)}（自定义）</option>`
+      : '',
+  ].join('');
+  const tagMap = { off: '关闭', selflift: '分段', latent_refine: isRefvsr ? 'RefVSR' : '重绘', upscale_only: '仅放大', stop_step: '停步导出' };
+  const spResInfo = formatSpResInfo(mode, curModel, parsed);
+  const previewCmd = mode === 'stop_step'
+    ? `--stop-after-step ${esc(S.form.stopAfterStep || '')}${S.form.stopPreview ? ' --stop-preview <auto>_preview.mp4' : ''}`
+    : (mode !== 'off' && curModel ? `--latent-upscaler ${esc(curModel + (S.form.latentUpscalerSpec || ''))}` : '');
+
+  return `
+    <details class="group" ${isOpen ? 'open' : ''} data-group="secondpass">
+      <summary>二次采样 <span class="accel-mode-tag ${mode !== 'off' ? 'is-tela' : 'is-normal'}">${tagMap[mode] || '关闭'}</span></summary>
+      <div class="group-body">
+        <div class="accel-mode-bar" role="group" aria-label="二次采样模式">
+          <button type="button" class="accel-mode-btn ${mode === 'off' ? 'on' : ''}" data-sp-mode="off">关闭</button>
+          ${caps.latentUpscaler ? `<button type="button" class="accel-mode-btn is-tela ${mode === 'selflift' ? 'on' : ''}" data-sp-mode="selflift">分段 S1+S2</button>` : ''}
+          ${caps.latentUpscaler ? `<button type="button" class="accel-mode-btn is-tela ${mode === 'latent_refine' ? 'on' : ''}" data-sp-mode="latent_refine">重绘 / RefVSR</button>` : ''}
+          ${caps.latentUpscaler ? `<button type="button" class="accel-mode-btn is-tela ${mode === 'upscale_only' ? 'on' : ''}" data-sp-mode="upscale_only">仅放大</button>` : ''}
+          ${caps.stopAfterStep ? `<button type="button" class="accel-mode-btn is-tela ${mode === 'stop_step' ? 'on' : ''}" data-sp-mode="stop_step">停步导出</button>` : ''}
+        </div>
+        ${mode === 'off' ? `<div class="help">单次完整采样。主「分辨率」为一采尺寸，未指定目标尺寸时默认按官方 <b>×2</b> 放大。支持分段二采（<code>:S1+S2</code>）、重绘/RefVSR（<code>:denoise=</code>）、仅放大与停步导出。</div>` : ''}
+        ${(mode === 'selflift' || mode === 'latent_refine' || mode === 'upscale_only') ? `
+          <div class="field" data-field="latentUpscaler">
+            <label for="f_latentUpscaler">Latent 放大权重</label>
+            <select id="f_latentUpscaler" data-key="latentUpscaler">${modelOptions}</select>
+          </div>
+          ${mode === 'selflift' ? `
+            <div class="row-3-eq">
+              <div class="field"><label for="sp_s1">一采步数 S1</label><input type="number" id="sp_s1" data-sp-spec="selflift" min="1" max="50" value="${esc(parsed.s1)}"></div>
+              <div class="field"><label for="sp_s2">二采步数 S2</label><input type="number" id="sp_s2" data-sp-spec="selflift" min="1" max="50" value="${esc(parsed.s2)}"></div>
+              <div class="field"><label for="sp_split">split sigma（可选）</label><input type="number" id="sp_split" data-sp-spec="selflift" step="0.01" min="0" max="1" placeholder="留空自动切" value="${esc(parsed.split)}"></div>
+            </div>
+            <div class="help">总步数必须等于 S1+S2（如 6 步拆为 4+2）；留空 <code>split sigma</code> 默认在节点 S1 处切换（Pika 6 步为 <code>0.571429</code>），手填时须小于一采末步前节点 sigma。不可与 <code>--window-frames</code> 同用。</div>
+          ` : ''}
+          ${mode === 'latent_refine' ? `
+            <div class="row-2">
+              <div class="field"><label for="sp_denoise">重绘 denoise</label><input type="number" id="sp_denoise" data-sp-spec="latent_refine" step="0.05" min="0.05" max="1" value="${esc(parsed.denoise)}"></div>
+              <div class="field"><label for="sp_steps">二采步数</label><input type="number" id="sp_steps" data-sp-spec="latent_refine" min="1" max="${isRefvsr ? 2 : (caps.latentUpscalerSampler ? 50 : 2)}" value="${esc(parsed.steps)}"></div>
+            </div>
+            <div class="help">${isRefvsr
+              ? '已自动识别为 <b>TaoMate-RefVSR</b> 专用权重（含 <code>spatial_residual</code>）：请配对挂载其 adapter LoRA，步数限 1 或 2，默认锁音频与 <code>--spark-warmup 0</code>；传入 <code>--canvas</code> 可跳过一采直超 2K。'
+              : '重绘模式会<b>先跑满一采全部步数</b>，放大后再额外重绘指定步数（如 6+2=8 步，支持长视频分窗）。若想 4+2 共 6 步请切至「分段 S1+S2」。'}</div>
+          ` : ''}
+          ${mode === 'upscale_only' ? `
+            <div class="help">一采结束后仅做 Latent 放大，不跑二采 DiT（速度较快，支持长视频分窗）。</div>
+          ` : ''}
+          ${spResInfo ? `<div class="help" id="spResInfo" style="color:var(--accent,#7aa2f7);font-weight:500;">${esc(spResInfo)}</div>` : ''}
+          ${!sameSize ? `
+            <div class="row-2">
+              <div class="field"><label for="sp_size">目标尺寸（可选）</label><input type="text" id="sp_size" data-sp-spec="${mode}" placeholder="留空默认 ×2" value="${esc(parsed.size)}"></div>
+              <div class="field"><label for="sp_scale">或倍数 :x（可选）</label><input type="number" id="sp_scale" data-sp-spec="${mode}" step="0.25" min="1" max="4" placeholder="默认 2" value="${esc(parsed.scale)}"></div>
+            </div>
+          ` : ''}
+          ${(mode === 'selflift' || mode === 'latent_refine') && (caps.latentUpscalerSampler || caps.latentUpscalerSparkWarmup) ? `
+            <div class="row-2">
+              ${caps.latentUpscalerSampler ? `
+                <div class="field">
+                  <label for="sp_sampler">二采采样器</label>
+                  <select id="sp_sampler" data-sp-spec="${mode}">
+                    <option value="">沿用一采采样器</option>
+                    ${samplerOpts.map((o) => `<option value="${esc(o.value)}" ${parsed.sampler === o.value ? 'selected' : ''}>${esc(o.label)}</option>`).join('')}
+                  </select>
+                </div>
+              ` : ''}
+              ${caps.latentUpscalerSparkWarmup ? `
+                <div class="field">
+                  <label for="sp_spark_warmup">二采 Spark 预热 (:spark-warmup=)</label>
+                  <input type="number" id="sp_spark_warmup" data-sp-spec="${mode}" step="0.05" min="0" max="1" placeholder="留空默认（RefVSR 为 0）" value="${esc(parsed.sparkWarmup)}">
+                </div>
+              ` : ''}
+            </div>
+          ` : ''}
+          ${previewCmd ? `<div class="help" style="font-family:var(--mono);word-break:break-all;">${previewCmd}</div>` : ''}
+        ` : ''}
+        ${mode === 'stop_step' ? `
+          <div class="row-2">
+            ${renderField('stopAfterStep', S.schema.params.stopAfterStep, true)}
+            ${renderField('stopPreview', S.schema.params.stopPreview, true)}
+          </div>
+          <div class="help">输出自动保存为 .safetensors；完成后点击「送入二采」会自动填入 <code>--canvas</code> 与 <code>--resume-step</code> 无损续跑。</div>
+          ${previewCmd ? `<div class="help" style="font-family:var(--mono);word-break:break-all;">${previewCmd}</div>` : ''}
+        ` : ''}
+      </div>
+    </details>`;
+}
+
 function renderResAndDurSection() {
   const ratios = ['16:9', '9:16', '1:1', '4:3', '3:4', '21:9', 'custom'];
   const frames = Number(S.form.frames) || 73;
-  const durSec = (frames / 24).toFixed(2);
+  const durSec = (frames / 24).toFixed(1);
   const targetSec = Number((frames / 24).toFixed(1));
   const isCustom = S.resCalc.ratio === 'custom';
 
@@ -748,19 +1082,25 @@ function renderResAndDurSection() {
       ${isCustom ? `<input type="text" id="f_size" data-key="size" value="${esc(S.form.size || '')}" placeholder="736x1280">` : ''}
     </div>`;
 
-  const durHtml = (S.scenario === 'still' || S.scenario === 'storyboard') ? '' : `
-    <div class="field">
-      <label for="calcDur">目标时长 <span>Duration</span></label>
-      <div class="dur-row">
-        <div class="input-unit" title="输入目标秒数，自动对齐到 17k+5 帧">
-          <input type="number" id="calcDur" step="0.1" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}">
-          <span>秒</span>
+  const seedHtml = renderField('seed', S.schema.params.seed);
+  const durSeedHtml = (S.scenario === 'still' || S.scenario === 'storyboard')
+    ? seedHtml
+    : `
+      <div class="dur-seed-row">
+        <div class="field dur-field">
+          <label for="calcDur">时长 <span>24fps</span></label>
+          <div class="dur-row">
+            <div class="input-unit dur-in" title="输入目标秒数，自动对齐到 17k+5 帧">
+              <input type="number" id="calcDur" step="0.1" min="0.2" max="59" value="${S.targetDur ?? Math.round(frames / 24)}">
+              <span>秒</span>
+            </div>
+            <div class="dur-info" id="durReadout" title="${frames} 帧 · ${(frames / 24).toFixed(2)} 秒 @ 24 fps">${frames} 帧 · ${durSec}秒</div>
+          </div>
         </div>
-        <div class="dur-info" id="durReadout">${frames} 帧 · ${durSec} 秒 @ 24 fps</div>
-      </div>
-    </div>`;
+        ${seedHtml}
+      </div>`;
 
-  return resHtml + durHtml;
+  return resHtml + durSeedHtml;
 }
 
 const SCHED_LORAS = {
@@ -877,8 +1217,13 @@ function renderField(key, d, compact) {
         <button type="button" class="seed-mode-btn${S.seedMode === 'fixed' ? ' on' : ''}" data-seed-mode="fixed" title="固定使用当前种子">固定</button>
         <button type="button" class="seed-mode-btn${S.seedMode === 'inc' ? ' on' : ''}" data-seed-mode="inc" title="每次生成后自动 +1">递增</button>
       </span>`
-    : '';
-  const label = `<label for="${id}" ${d.help ? `title="${esc(d.help)}"` : ''}>${esc(d.label || key)}${d.required ? ' <span class="req">*</span>' : ''}${labelExtra}</label>`;
+    : key === 'prompt'
+      ? '<span class="create-hint-tag">支持 @ 引用</span>'
+      : '';
+  const rawLabel = d.label || key;
+  const displayLabel = compact ? rawLabel.replace(/\s*\(--[^)]+\)\s*$/, '') : rawLabel;
+  const labelTitle = [rawLabel, d.help].filter(Boolean).join(' — ');
+  const label = `<label for="${id}" title="${esc(labelTitle)}"><span class="label-text">${esc(displayLabel)}</span>${d.required ? ' <span class="req">*</span>' : ''}${labelExtra}</label>`;
   const help = d.help && !CORE_KEYS.has(key) && !compact ? `<div class="help">${esc(d.help)}</div>` : '';
   const sugg = d.suggestions && !CORE_KEYS.has(key) && !compact
     ? `<div class="sugg">${d.suggestions.map((s) => `<button type="button" data-set="${esc(key)}" data-val="${esc(s)}">${esc(s)}</button>`).join('')}</div>`
@@ -888,9 +1233,9 @@ function renderField(key, d, compact) {
   switch (d.type) {
     case 'textarea':
       if (key === 'prompt') {
-        input = `<div class="prompt-wrap"><div class="prompt-backdrop" id="promptBackdrop" aria-hidden="true"></div><textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea><div class="at-menu hidden" id="atMenu" role="listbox"></div></div>`;
+        input = `<div class="prompt-wrap"><div class="prompt-backdrop" id="promptBackdrop" aria-hidden="true"></div><textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea><div class="at-menu hidden" id="atMenu" role="listbox"></div></div><div class="ta-resizer" data-resize-for="${id}" title="拖拽调整高度"></div>`;
       } else {
-        input = `<textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea>`;
+        input = `<textarea id="${id}" data-key="${esc(key)}" placeholder="${esc(d.placeholder || '')}">${esc(val || '')}</textarea><div class="ta-resizer" data-resize-for="${id}" title="拖拽调整高度"></div>`;
       }
       break;
     case 'number':
@@ -907,12 +1252,16 @@ function renderField(key, d, compact) {
           ${d.step != null ? `step="${d.step}"` : ''} placeholder="${esc(d.placeholder || '默认')}">`;
       }
       break;
-    case 'select':
+    case 'select': {
+      const opts = d.options || [];
+      const curStr = String(val ?? '');
+      const hasVal = !curStr || opts.some((o) => String(o.value) === curStr);
       input = `<select id="${id}" data-key="${esc(key)}">${
-        (d.options || []).map((o) =>
-          `<option value="${esc(o.value)}" ${String(val ?? '') === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')
-      }</select>`;
+        opts.map((o) =>
+          `<option value="${esc(o.value)}" ${curStr === String(o.value) ? 'selected' : ''}>${esc(o.label)}</option>`).join('')
+      }${!hasVal ? `<option value="${esc(curStr)}" selected>${esc(curStr)}（自定义）</option>` : ''}</select>`;
       break;
+    }
     case 'presetselect': {
       const scanned = (S.status && S.status.assets && S.status.assets.presets) || (S.schema && S.schema.presets) || [];
       const opts = [{ value: '', label: '不使用预设（手动指定全部参数）' }, ...(scanned.length ? scanned : (d.options || []).filter((o) => o.value))];
@@ -945,6 +1294,19 @@ function renderField(key, d, compact) {
         <datalist id="dl_platoKeys">${pks.map((p) => `<option value="${esc(p.path)}">${esc(p.rel || p.file)}</option>`).join('')}</datalist>`;
       break;
     }
+    case 'latentupscalerselect': {
+      const models = getLatentUpscaleModels();
+      const hasVal = val && models.some((m) => val === (m.file || m.name || m.path) || val === m.path);
+      input = `<select id="${id}" data-key="${esc(key)}">
+        <option value="">（不使用）</option>
+        ${models.map((m) => {
+          const v = m.file || m.name || m.path;
+          return `<option value="${esc(v)}" ${String(val ?? '') === String(v) ? 'selected' : ''}>${esc(v.replace(/\.safetensors$/i, ''))}</option>`;
+        }).join('')}
+        ${val && !hasVal ? `<option value="${esc(val)}" selected>${esc(val)}（自定义）</option>` : ''}
+      </select>`;
+      break;
+    }
     case 'toggle': {
       const on = val === true || val === 'true' || val === 'on' || val === 1;
       input = `<label class="check"><input type="checkbox" id="${id}" data-key="${esc(key)}" ${on ? 'checked' : ''}> 启用</label>`;
@@ -971,22 +1333,36 @@ function renderField(key, d, compact) {
     }
     case 'file': {
       const accept = d.accept || 'image,video';
+      const isAudio = accept === 'audio';
+      const acceptLabel = isAudio ? '音频文件' : accept === 'image' ? '图片' : accept === 'video' ? '视频' : '图片 / 视频';
       const info = val ? resolveMediaPreview(val) : null;
-      const previewHtml = info ? `
+      const kindCls = info && info.kind === 'video' ? 'video' : info && info.kind === 'audio' ? 'audio' : '';
+      const kindLabel = info && info.kind === 'video' ? '视频' : info && info.kind === 'audio' ? '音频' : info && info.kind === 'image' ? '图片' : '文件';
+      const previewHtml = !info ? '' : isAudio ? `
+        <div class="audio-card" title="${esc(val)}">
+          <div class="audio-card-head">
+            <span class="ref-badge audio">音频</span>
+            <span class="ref-name">${esc(info.name)}</span>
+            <button type="button" class="btn ghost icon sm danger" data-fileclear="${esc(key)}" title="清除">×</button>
+          </div>
+          ${info.url
+            ? `<audio class="audio-player" src="${esc(info.url)}" controls preload="metadata"></audio>`
+            : '<div class="audio-unplayable">本地路径（无法直接试听）</div>'}
+        </div>` : `
         <div class="ref-row">
           <div class="ref-thumb">${info.url && info.kind === 'image'
             ? `<img src="${esc(info.url)}" alt="">`
             : info.url && info.kind === 'video'
               ? `<video src="${esc(info.url)}" muted preload="metadata"></video>`
-              : `<div class="ref-thumb-ph">${info.kind === 'video' ? '视频' : info.kind === 'image' ? '图片' : '文件'}</div>`}</div>
+              : `<div class="ref-thumb-ph">${kindLabel}</div>`}</div>
           <div class="ref-head">
-            <span class="ref-badge ${info.kind === 'video' ? 'video' : ''}">${info.kind === 'video' ? '视频' : info.kind === 'image' ? '图片' : '文件'}</span>
+            <span class="ref-badge ${kindCls}">${kindLabel}</span>
             <span class="ref-name" title="${esc(val)}">${esc(info.name)}</span>
           </div>
           <div class="ref-act">
             <button type="button" class="btn ghost icon sm danger" data-fileclear="${esc(key)}" title="清除">×</button>
           </div>
-        </div>` : '';
+        </div>`;
       const libItems = getFileLibraryItems(accept);
       const libBtn = libItems.length ? `<button type="button" class="btn ghost sm file-lib-btn" data-filelib="${esc(key)}">素材库</button>` : '';
       const libHtml = libItems.length ? `
@@ -997,17 +1373,31 @@ function renderField(key, d, compact) {
               <span>${esc(it.name)}</span>
             </button>`).join('')}
         </div>` : '';
+      const pickHtml = info ? '' : `
+          <div class="ref-pick" data-filepick="${esc(key)}" data-accept="${esc(accept)}"${isAudio ? ' title="支持 .wav / .mp3 / .flac / .ogg"' : ''}>
+            <span class="btn-tag">选择文件</span>
+            <span>点击或拖入${acceptLabel}</span>
+            ${libBtn}
+          </div>
+          ${libHtml}`;
       input = `
         <div class="file-box">
           ${previewHtml}
-          <div class="ref-pick" data-filepick="${esc(key)}" data-accept="${esc(accept)}">
-            <span class="btn-tag">选择文件</span>
-            <span>${val ? '替换（点击或拖入图片 / 视频）' : '点击或拖入图片 / 视频'}</span>
-            ${libBtn}
-          </div>
-          ${libHtml}
-          <input type="text" id="${id}" data-key="${esc(key)}" value="${esc(val ?? '')}" placeholder="${esc(d.placeholder || '或输入/粘贴文件路径')}">
+          ${pickHtml}
         </div>`;
+      break;
+    }
+    case 'dir': {
+      const home = (S.schema && S.schema.config && S.schema.config.telaHome) || '';
+      const defSpill = key === 'spillDir' && home ? `${home.replace(/\\/g, '/').replace(/\/+$/, '')}/spill` : '';
+      const quickBtn = defSpill && val !== defSpill
+        ? `<div class="sugg"><button type="button" data-set="${esc(key)}" data-val="${esc(defSpill)}">填入默认目录：${esc(defSpill)}</button></div>`
+        : '';
+      input = `<div class="seed-wrap">
+        <input type="text" id="${id}" data-key="${esc(key)}" value="${esc(val ?? '')}" placeholder="${esc(d.placeholder || '')}">
+        <button type="button" class="btn ghost sm" data-dirpick="${esc(key)}" title="打开系统文件夹选择器">浏览…</button>
+        ${val ? `<button type="button" class="btn ghost sm" data-dirclear="${esc(key)}" title="清空">×</button>` : ''}
+      </div>${quickBtn}`;
       break;
     }
     default:
@@ -1065,18 +1455,36 @@ window.__refDimLoad = function (el, w, h) {
   if (dimEl) dimEl.textContent = formatRefDim(w, h);
 };
 
-function refThumbHtml(r, cls) {
+const MEDIA_PH_SVG = {
+  audio: '<svg class="media-ph-ico is-wide" viewBox="0 0 64 36" fill="none"><rect x="2" y="14" width="4" height="8" rx="2" fill="currentColor" opacity=".42"/><rect x="9" y="9" width="4" height="18" rx="2" fill="currentColor" opacity=".68"/><rect x="16" y="5" width="4" height="26" rx="2" fill="currentColor" opacity=".92"/><rect x="23" y="11" width="4" height="14" rx="2" fill="currentColor" opacity=".72"/><rect x="30" y="3" width="4" height="30" rx="2" fill="currentColor"/><rect x="37" y="8" width="4" height="20" rx="2" fill="currentColor" opacity=".82"/><rect x="44" y="12" width="4" height="12" rx="2" fill="currentColor" opacity=".62"/><rect x="51" y="6" width="4" height="24" rx="2" fill="currentColor" opacity=".84"/><rect x="58" y="14" width="4" height="8" rx="2" fill="currentColor" opacity=".42"/></svg>',
+  video: '<svg class="media-ph-ico" viewBox="0 0 48 36" fill="none"><rect x="3" y="4" width="42" height="28" rx="5" stroke="currentColor" stroke-width="2.4" opacity=".82"/><path d="M20 12.5L31 18L20 23.5V12.5Z" fill="currentColor"/></svg>',
+  image: '<svg class="media-ph-ico" viewBox="0 0 48 36" fill="none"><rect x="3" y="4" width="42" height="28" rx="5" stroke="currentColor" stroke-width="2.4" opacity=".82"/><circle cx="15" cy="13" r="3" fill="currentColor" opacity=".85"/><path d="M9 27L19 18L27 25L33 20L39 27H9Z" fill="currentColor" opacity=".72"/></svg>',
+  file: '<svg class="media-ph-ico is-doc" viewBox="0 0 36 40" fill="none"><path d="M7 4H22L29 11V34C29 35.6569 27.6569 37 26 37H7C5.34315 37 4 35.6569 4 34V7C4 5.34315 5.34315 4 7 4Z" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" opacity=".82"/><path d="M21 4V11H29" stroke="currentColor" stroke-width="2.3" stroke-linejoin="round" opacity=".82"/><rect x="10" y="18" width="13" height="2.4" rx="1.2" fill="currentColor" opacity=".72"/><rect x="10" y="24" width="9" height="2.4" rx="1.2" fill="currentColor" opacity=".52"/></svg>',
+};
+
+function mediaPlaceholderHtml(kind, name, compact = false) {
+  const k = MEDIA_PH_SVG[kind] ? kind : 'file';
+  const m = !compact && String(name || '').match(/\.([a-z0-9]{2,6})$/i);
+  const ext = m ? `<div class="media-ph-ext">${esc(m[1].toUpperCase())}</div>` : '';
+  return `<div class="media-ph is-${k}${compact ? ' is-compact' : ''}" aria-hidden="true">${MEDIA_PH_SVG[k]}${ext}</div>`;
+}
+
+window.__thumbErr = function (el, kind) {
+  if (!el || !el.parentNode) return;
+  el.outerHTML = mediaPlaceholderHtml(kind, el.dataset.name, el.dataset.compact === '1');
+};
+
+function refThumbHtml(r) {
   const url = refThumbUrl(r);
-  if (r.kind === 'image' && url) return `<img src="${esc(url)}" alt="" onload="window.__refDimLoad(this,this.naturalWidth,this.naturalHeight)" onerror="this.remove()">`;
-  if (r.kind === 'video' && url) return `<video src="${esc(url)}" muted preload="metadata" onloadedmetadata="window.__refDimLoad(this,this.videoWidth,this.videoHeight)" onerror="this.remove()"></video>`;
-  const label = r.kind === 'video' ? '视频' : r.kind === 'audio' ? '音频' : '图片';
-  return `<div class="${cls || 'ref-thumb-ph'}">${label}</div>`;
+  if (r.kind === 'image' && url) return `<img src="${esc(url)}" alt="" data-name="${esc(r.name)}" data-compact="1" onload="window.__refDimLoad(this,this.naturalWidth,this.naturalHeight)" onerror="window.__thumbErr(this,'image')">`;
+  if (r.kind === 'video' && url) return `<video src="${esc(url)}" muted preload="metadata" data-name="${esc(r.name)}" data-compact="1" onloadedmetadata="window.__refDimLoad(this,this.videoWidth,this.videoHeight)" onerror="window.__thumbErr(this,'video')"></video>`;
+  return mediaPlaceholderHtml(r.kind || 'file', r.name, true);
 }
 
 function fileLibThumbHtml(it) {
-  if (it.kind === 'video') return `<video src="${esc(it.url)}" muted preload="metadata"></video>`;
-  if (it.kind === 'image') return `<img src="${esc(it.url)}" alt="" loading="lazy">`;
-  return `<div class="file-lib-ph">${it.kind === 'audio' ? '音频' : '文件'}</div>`;
+  if (it.kind === 'video') return `<video src="${esc(it.url)}" muted preload="metadata" data-name="${esc(it.name)}" data-compact="1" onerror="window.__thumbErr(this,'video')"></video>`;
+  if (it.kind === 'image') return `<img src="${esc(it.url)}" alt="" loading="lazy" data-name="${esc(it.name)}" data-compact="1" onerror="window.__thumbErr(this,'image')">`;
+  return mediaPlaceholderHtml(it.kind || 'file', it.name, true);
 }
 
 function renderRefsSection() {
@@ -1141,12 +1549,17 @@ function renderRefmodsSection() {
 }
 
 function renderExtendsSection() {
-  const libItems = getFileLibraryItems('video');
+  const libItems = [...getFileLibraryItems('video'), ...(Array.isArray(S.latents) ? S.latents : [])];
   const rows = S.extends.map((e, i) => `
     <div class="extend-row" data-i="${i}">
-      <input type="text" list="dl_extend_files" data-extpath="${i}" placeholder="视频路径（从素材库/成片库选择或粘贴路径）" value="${esc(e.path || '')}">
+      <input type="text" list="dl_extend_files" data-extpath="${i}" placeholder="视频或 .safetensors 隐空间路径" value="${esc(e.path || '')}">
       <input type="number" step="1" min="1" data-extframes="${i}" placeholder="帧数" title="续写帧数（可选）" value="${e.frames ?? ''}">
-      <input type="number" step="1" min="0" data-extat="${i}" placeholder="at=" title="起始帧索引 at=<idx>（可选）" value="${e.at ?? ''}">
+      <input type="number" step="1" data-extat="${i}" placeholder="at=" title="起始帧索引 at=<idx>（可选，支持负数）" value="${e.at ?? ''}">
+      <select data-extanchor="${i}" title="锚点方向 :head / :tail">
+        <option value="" ${!e.anchor ? 'selected' : ''}>自动</option>
+        <option value="head" ${e.anchor === 'head' ? 'selected' : ''}>:head</option>
+        <option value="tail" ${e.anchor === 'tail' ? 'selected' : ''}>:tail</option>
+      </select>
       <label class="inline-check" title=":no-audio 忽略原音轨"><input type="checkbox" data-extnoaudio="${i}" ${e.noAudio ? 'checked' : ''}> 无音</label>
       <label class="inline-check" title=":soft 柔和衔接"><input type="checkbox" data-extsoft="${i}" ${e.soft ? 'checked' : ''}> 柔和</label>
       <button type="button" class="btn ghost icon sm danger" data-extdel="${i}" title="移除">×</button>
@@ -1154,11 +1567,11 @@ function renderExtendsSection() {
   return `
     <div class="field">
       <div class="lora-head">
-        <span>视频/音频续写 (--extend)</span>
+        <span>视频/隐空间续写 (--extend)</span>
         <button type="button" class="link-btn" id="btnAddExtend">+ 添加</button>
       </div>
       <datalist id="dl_extend_files">${libItems.map((x) => `<option value="${esc(x.path)}">${esc(x.name)}</option>`).join('')}</datalist>
-      ${rows || '<div class="help">可选：接续已有视频或音频生成后续片段（0.5.21 新增）</div>'}
+      ${rows || '<div class="help">可选：接续已有视频或无损 .safetensors 隐空间生成后续片段（支持 :head/:tail）</div>'}
     </div>`;
 }
 
@@ -1177,7 +1590,10 @@ function renderShotsInline() {
           <button type="button" class="btn ghost icon sm danger" data-shot-del="${i}" ${shots.length <= 1 ? 'disabled' : ''} title="删除">×</button>
         </div>
       </div>
-      <textarea rows="2" data-shot-idx="${i}" data-shot-key="prompt" placeholder="描述镜头 ${i + 1} 的画面内容…">${esc(sh.prompt || '')}</textarea>
+      <div>
+        <textarea id="inlineShotPrompt_${i}" rows="2" data-shot-idx="${i}" data-shot-key="prompt" placeholder="描述镜头 ${i + 1} 的画面内容…">${esc(sh.prompt || '')}</textarea>
+        <div class="ta-resizer" data-resize-for="inlineShotPrompt_${i}" title="拖拽调整高度"></div>
+      </div>
       <div class="row-3-eq">
         <div class="field"><label>时长 (秒)</label><input type="number" step="0.1" min="0.2" max="30" data-shot-idx="${i}" data-shot-key="seconds" placeholder="3" value="${esc(sh.seconds ?? '')}"></div>
         <div class="field"><label>或帧数</label><input type="number" step="1" min="5" max="1433" data-shot-idx="${i}" data-shot-key="frames" placeholder="自动" value="${esc(sh.frames ?? '')}"></div>
@@ -1248,10 +1664,31 @@ function renderLoraSection() {
 // ─────────────────────────────────────────────────────────
 function bindFormEvents() {
   const form = $('#paramForm');
+  const createForm = $('#createForm');
+  const roots = [form, createForm].filter(Boolean);
 
-  form.oninput = form.onchange = (e) => {
+  const onInputOrChange = (e) => {
+    const host = e.currentTarget || form;
     const t = e.target;
     S.touched = true;
+
+    if (t.dataset && t.dataset.spSpec) {
+      S.form.latentUpscalerSpec = buildLatentSpecFromUI(t.dataset.spSpec);
+      if (t.dataset.spSpec === 'selflift') {
+        const sm = String(S.form.latentUpscalerSpec || '').match(/(?:^|:)(\d+)\+(\d+)(?=$|:)/);
+        if (sm) {
+          if (S.form.knots) {
+            S.form.steps = '';
+          } else {
+            S.form.steps = Number(sm[1]) + Number(sm[2]);
+            if ($('#f_steps')) $('#f_steps').value = S.form.steps;
+          }
+        }
+      }
+      updateSpResInfoEl();
+      schedulePreview();
+      return;
+    }
 
     if (t.id === 'calcRatio' || t.id === 'calcMp' || t.id === 'calcAlign') {
       S.resCalc.ratio = $('#calcRatio').value;
@@ -1263,6 +1700,7 @@ function bindFormEvents() {
         S.form.size = computeSize(S.resCalc.ratio, S.resCalc.mp, S.resCalc.align);
         const ro = $('#resReadout');
         if (ro) ro.textContent = S.form.size + ' px';
+        updateSpResInfoEl();
         if ($('#f_size')) renderForm();
       }
       schedulePreview();
@@ -1273,8 +1711,9 @@ function bindFormEvents() {
       S.targetDur = t.value;
       const f = snapFrames(t.value);
       S.form.frames = f;
+      const secStr = (f / 24).toFixed(1);
       const ro = $('#durReadout');
-      if (ro) ro.textContent = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
+      if (ro) { ro.textContent = `${f} 帧 · ${secStr}秒`; ro.title = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`; }
       schedulePreview();
       return;
     }
@@ -1316,6 +1755,7 @@ function bindFormEvents() {
       } else if (m === 'knots') {
         S.form.steps = '';
       }
+      syncSelfLiftSplitToTotal();
       renderForm();
       schedulePreview();
       return;
@@ -1332,6 +1772,7 @@ function bindFormEvents() {
           S.form.steps = parseInt(sm[1], 10);
           const stEl = $('#f_steps');
           if (stEl) stEl.value = S.form.steps;
+          syncSelfLiftSplitToTotal();
         }
       }
       schedulePreview();
@@ -1384,16 +1825,21 @@ function bindFormEvents() {
       if (k === 'sampler') {
         if (S.form.sampler === 'piflow' && !S.form.steps) S.form.steps = 4;
         if (S.form.sampler !== 'piflow') S.form.dwdAdapter = '';
+        syncSelfLiftSplitToTotal();
         renderForm();
         schedulePreview();
         return;
       }
+      if (k === 'steps' || k === 'knots') {
+        syncSelfLiftSplitToTotal();
+      }
       if (k === 'frames') {
         const f = Number(S.form.frames) || 1;
+        const secStr = (f / 24).toFixed(1);
         const cd = $('#calcDur');
-        if (cd) cd.value = (f / 24).toFixed(1);
+        if (cd) cd.value = secStr;
         const ro = $('#durReadout');
-        if (ro) ro.textContent = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`;
+        if (ro) { ro.textContent = `${f} 帧 · ${secStr}秒`; ro.title = `${f} 帧 · ${(f / 24).toFixed(2)} 秒 @ 24 fps`; }
       } else if (k === 'size') {
         const ro = $('#resReadout');
         if (ro) ro.textContent = (S.form.size || '') + ' px';
@@ -1403,6 +1849,10 @@ function bindFormEvents() {
         $$('[data-seed-mode]').forEach((b) => b.classList.toggle('on', b.dataset.seedMode === S.seedMode));
       }
       applyShowIf();
+      if (k === 'audio' && (S.form.audio === 'custom' || S.form.audio === 'forced')) {
+        const extra = $('#createForm > [data-field="audioWindow"]:not(.hidden)') || $('#createForm > [data-field="audioPath"]:not(.hidden)');
+        if (extra) extra.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+      }
       schedulePreview();
     } else if (t.dataset.quant) {
       S.quant[t.dataset.quant] = t.value;
@@ -1425,6 +1875,7 @@ function bindFormEvents() {
         S.form.knots = pikaKnots;
         S.form.sampler = 'lcm';
         S.form.cfg = 1;
+        syncSelfLiftSplitToTotal();
         renderForm();
       } else if (!hasPika && S.scheduleMode === 'pika6' && S.form.knots === pikaKnots) {
         S.scheduleMode = '';
@@ -1456,6 +1907,9 @@ function bindFormEvents() {
     } else if (t.dataset.extat != null) {
       S.extends[t.dataset.extat].at = t.value === '' ? '' : Number(t.value);
       schedulePreview();
+    } else if (t.dataset.extanchor != null) {
+      S.extends[t.dataset.extanchor].anchor = t.value;
+      schedulePreview();
     } else if (t.dataset.extnoaudio != null) {
       S.extends[t.dataset.extnoaudio].noAudio = t.checked;
       schedulePreview();
@@ -1473,11 +1927,11 @@ function bindFormEvents() {
         S.shots[idx][key] = t.value;
         if (key === 'seconds' && t.value !== '') {
           S.shots[idx].frames = '';
-          const fEl = form.querySelector(`[data-shot-idx="${idx}"][data-shot-key="frames"]`);
+          const fEl = host.querySelector(`[data-shot-idx="${idx}"][data-shot-key="frames"]`);
           if (fEl) fEl.value = '';
         } else if (key === 'frames' && t.value !== '') {
           S.shots[idx].seconds = '';
-          const sEl = form.querySelector(`[data-shot-idx="${idx}"][data-shot-key="seconds"]`);
+          const sEl = host.querySelector(`[data-shot-idx="${idx}"][data-shot-key="seconds"]`);
           if (sEl) sEl.value = '';
         }
       }
@@ -1485,13 +1939,16 @@ function bindFormEvents() {
     }
   };
 
-  form.onclick = (e) => {
+  const onClick = (e) => {
+    const host = e.currentTarget || form;
     const b = e.target.closest('button');
     if (!b) return;
     const d = b.dataset;
 
     if (d.accelMode) {
       switchAccelMode(d.accelMode);
+    } else if (d.spMode) {
+      switchSecondPassMode(d.spMode);
     } else if (d.seedMode) {
       S.seedMode = d.seedMode;
       if ((S.seedMode === 'fixed' || S.seedMode === 'inc') && (S.form.seed === '' || S.form.seed == null || Number(S.form.seed) < 0)) {
@@ -1514,6 +1971,7 @@ function bindFormEvents() {
       S.form[k] = def.type === 'number' ? Number(d.val) : d.val;
       const el = $(`[data-key="${k}"]`);
       if (el) el.value = d.val;
+      if (def.type === 'dir') renderForm();
       applyShowIf();
       schedulePreview();
     } else if (d.refdel != null) {
@@ -1541,8 +1999,32 @@ function bindFormEvents() {
     } else if (d.fileclear) {
       S.form[d.fileclear] = '';
       renderForm(); schedulePreview();
+    } else if (d.dirclear) {
+      S.form[d.dirclear] = '';
+      renderForm(); schedulePreview();
+    } else if (d.dirpick) {
+      const k = d.dirpick;
+      const def = S.schema.params[k] || {};
+      const origText = b.textContent;
+      b.disabled = true;
+      b.textContent = '选择中…';
+      api('/api/pick-dir', {
+        method: 'POST',
+        body: JSON.stringify({ initial: S.form[k] || '', title: def.label || '选择目录' }),
+      }).then((r) => {
+        if (r && r.path) {
+          S.form[k] = r.path;
+          renderForm();
+          schedulePreview();
+        }
+      }).catch((err) => {
+        toast('选择目录失败：' + (err.message || err), 'err');
+      }).finally(() => {
+        b.disabled = false;
+        b.textContent = origText;
+      });
     } else if (d.filelib) {
-      const panel = form.querySelector(`[data-filelib-panel="${CSS.escape(d.filelib)}"]`);
+      const panel = host.querySelector(`[data-filelib-panel="${CSS.escape(d.filelib)}"]`);
       if (panel) panel.classList.toggle('hidden');
     } else if (d.filepickItem) {
       S.form[d.filepickItem] = d.path || '';
@@ -1594,6 +2076,12 @@ function bindFormEvents() {
     }
   };
 
+  roots.forEach((el) => {
+    el.oninput = onInputOrChange;
+    el.onchange = onInputOrChange;
+    el.onclick = onClick;
+  });
+
   const shotsImp = $('#inlineShotsImportInput');
   if (shotsImp) {
     shotsImp.onchange = async () => {
@@ -1634,7 +2122,7 @@ function bindFormEvents() {
     };
   }
 
-  $$('#paramForm [data-filepick]').forEach((fp) => {
+  $$('#paramForm [data-filepick], #createForm [data-filepick]').forEach((fp) => {
     const key = fp.dataset.filepick;
     const accept = fp.dataset.accept || 'image,video';
     fp.onclick = (e) => {
@@ -1649,7 +2137,7 @@ function bindFormEvents() {
     };
   });
 
-  $$('#paramForm details[data-group]').forEach((det) => {
+  $$('#paramForm details[data-group], #createForm details[data-group]').forEach((det) => {
     det.addEventListener('toggle', () => {
       S.openGroups[det.dataset.group] = det.open;
       saveDraft();
@@ -1815,6 +2303,10 @@ function applyShowIf() {
     } else if (d.showIf.in) show = d.showIf.in.includes(String(v));
     else if (d.showIf.notIn) show = !d.showIf.notIn.includes(String(v));
     wrap.classList.toggle('hidden', !show);
+    if (key === 'promptNeg') {
+      const negGroup = $('[data-group="prompt_neg"]');
+      if (negGroup) negGroup.classList.toggle('hidden', !show);
+    }
   }
 }
 
@@ -1898,7 +2390,7 @@ function renderIssues(errors, warnings) {
     previewScale: '预览缩放', vramBudget: '显存', checkpoint: '模型', knots: '采样表',
     shots: '多镜头', controlnet: 'ControlNet', controlVideo: '控制视频',
     extends: '续写', dubVideo: '配音', fromFile: '复用参数', guidance: '引导策略',
-    slg: 'SLG', metadata: '元数据', offline: '离线模式', refinerResidency: 'Refiner',
+    slg: 'SLG', prefixNoiseAug: '前缀噪声', metadata: '元数据', offline: '离线模式', refinerResidency: 'Refiner',
   };
   const items = [
     ...errors.map((e) => ({ k: 'err', f: e.field, m: e.msg })),
@@ -1918,7 +2410,7 @@ async function submitJob() {
     toast(S.form._errors[0].msg, 'err');
     const firstKey = S.form._errors[0].field;
     const el = firstKey === 'shots'
-      ? ($('#paramForm [data-shot-key="prompt"]') || $('#f_engineMode'))
+      ? ($('#createForm [data-shot-key="prompt"]') || $('#f_prompt') || $('#f_engineMode'))
       : (firstKey && $(`#f_${firstKey}`));
     if (el) el.focus();
     return;
@@ -2021,14 +2513,13 @@ function renderMonitor() {
   if (!j) {
     badge.className = 'mon-badge idle';
     badge.textContent = '待机';
-    $('#monPhase').textContent = '待机';
-    $('#monStepInfo').textContent = '—';
     $('#monBar').style.width = '0%';
     $('#monHw').textContent = '等待任务启动…';
     ['#mWall', '#mEncode', '#mSample', '#mDecode', '#mEngine'].forEach((id) => { $(id).textContent = '—'; });
     $('#monReuse').disabled = true;
     $('#monRerun').disabled = true;
     $('#monLogs').disabled = true;
+    $('#monCli').disabled = true;
     $('#monDownload').classList.add('disabled');
     $('#monCancel').classList.add('hidden');
     syncWallTimer(null);
@@ -2042,17 +2533,22 @@ function renderMonitor() {
   // 视口：优先展示当前任务成片；生成中若有实时预览帧则展示实时预览
   const stage = $('#heroStage');
   const isBusy = j.status === 'running' || j.status === 'queued';
-  if (j.outputUrl && !isBusy) {
+  const isLatentOut = /\.safetensors$/i.test(String(j.outputPath || j.outputUrl || ''));
+  const displayUrl = (isLatentOut && j.previewUrl) ? j.previewUrl : j.outputUrl;
+  if (displayUrl && !isBusy) {
     const curVid = stage.querySelector('video');
     const brokenVid = curVid && curVid.error;
-    if (S.heroUrl !== j.outputUrl || brokenVid) {
-      S.heroUrl = j.outputUrl;
+    if (S.heroUrl !== displayUrl || brokenVid) {
+      S.heroUrl = displayUrl;
       S.livePreview = null;
-      const isVid = /\.(mp4|webm)$/i.test(j.outputUrl);
-      const src = brokenVid ? `${j.outputUrl}${j.outputUrl.includes('?') ? '&' : '?'}t=${Date.now()}` : j.outputUrl;
+      const isVid = /\.(mp4|webm)$/i.test(displayUrl);
+      const src = brokenVid ? `${displayUrl}${displayUrl.includes('?') ? '&' : '?'}t=${Date.now()}` : displayUrl;
+      const pill = isLatentOut && j.previewUrl
+        ? `<span class="live-pill">第 ${esc((j.form && j.form.stopAfterStep) || '?')} 步停步预览 · 已保存 Latent</span>`
+        : '';
       stage.innerHTML = isVid
-        ? `<video src="${esc(src)}" controls preload="metadata" playsinline></video>`
-        : `<img src="${esc(src)}" alt="成片预览">`;
+        ? `${pill}<video src="${esc(src)}" controls preload="metadata" playsinline></video>`
+        : `${pill}<img src="${esc(src)}" alt="成片预览">`;
     }
   } else {
     if (j.status === 'running') S.heroUrl = null;
@@ -2073,25 +2569,34 @@ function renderMonitor() {
   });
 
   const pct = j.status === 'done' ? 100 : Math.max(0, Math.min(100, Math.round(j.progress || 0)));
-  $('#monPhase').textContent = phaseName[j.phase] || statusMap[j.status] || '准备中';
-  const stepParts = [];
-  if (st.step && st.totalSteps) stepParts.push(`步数 ${st.step}/${st.totalSteps}`);
-  if (st.secPerStep) stepParts.push(`最近一步 ${st.secPerStep.toFixed(2)} s`);
-  $('#monStepInfo').textContent = stepParts.length ? stepParts.join(' · ') : `${pct}%`;
 
   const bar = $('#monBar');
   bar.style.width = pct + '%';
   bar.parentElement.classList.toggle('done', j.status === 'done');
   bar.parentElement.classList.toggle('failed', j.status === 'failed');
 
-  // 硬件遥测行
-  const hw = [];
-  if (st.vram) hw.push(`显存 ${st.vram.usedGb} / ${st.vram.totalGb} GB`);
-  else if (st.peakMib) hw.push(`显存峰值 ${(st.peakMib / 1024).toFixed(1)} GiB`);
-  if (st.resident) hw.push(`常驻 ${st.resident.cur}/${st.resident.total} 层`);
-  if (st.attention) hw.push(st.sparkFallback ? `注意力 ${st.attention} (回退 ${st.sparkFallback})` : `注意力 ${st.attention}`);
-  if (st.error) hw.push(`错误: ${st.error}`);
-  $('#monHw').textContent = hw.length ? hw.join(' · ') : (j.status === 'running' ? '正在执行…' : '—');
+  // 当前进行状态
+  let curActivity = '';
+  if (j.status === 'failed') {
+    curActivity = st.error ? `错误: ${st.error}` : '任务失败';
+  } else if (j.status === 'cancelled') {
+    curActivity = '已取消';
+  } else if (j.status === 'done') {
+    curActivity = '已完成';
+  } else if (j.status === 'queued' || j.phase === 'queued') {
+    curActivity = '排队等待中…';
+  } else if (j.status === 'running') {
+    const detail = [];
+    if (st.shot && st.shot.total) detail.push(`分镜 ${st.shot.cur}/${st.shot.total}`);
+    if (j.phase === 'sampling' && st.step && st.totalSteps) detail.push(`第 ${st.step}/${st.totalSteps} 步`);
+    const label = j.phase === 'ready' ? '模型已就绪'
+      : j.phase === 'done' ? '正在保存收尾'
+      : `正在${phaseName[j.phase] || '执行'}`;
+    curActivity = detail.length ? `${label}（${detail.join(' · ')}）` : `${label}…`;
+  } else {
+    curActivity = phaseName[j.phase] || statusMap[j.status] || '等待任务启动…';
+  }
+  $('#monHw').textContent = curActivity;
 
   // 5 个性能卡
   const stages = st.stages || {};
@@ -2111,6 +2616,10 @@ function renderMonitor() {
   $('#mEngine').textContent = engSec != null ? fmtSec(engSec) : '—';
 
   const extraParts = [];
+  if (st.vram) extraParts.push(`显存 ${st.vram.usedGb} / ${st.vram.totalGb} GB`);
+  else if (st.peakMib) extraParts.push(`显存峰值 ${(st.peakMib / 1024).toFixed(1)} GiB`);
+  if (st.resident) extraParts.push(`显存驻留 ${st.resident.cur}/${st.resident.total} 层`);
+  if (st.attention) extraParts.push(st.sparkFallback ? `注意力 ${st.attention} (回退 ${st.sparkFallback})` : `注意力 ${st.attention}`);
   if (st.ditStream) extraParts.push(`流送层 ${st.ditStream.streamed}/${st.ditStream.total}`);
   if (st.cacheState) extraParts.push(`缓存 ${st.cacheState}`);
   if (st.clip && st.clip.cacheHit !== undefined) extraParts.push(`clip命中:${st.clip.cacheHit ? '是' : '否'}`);
@@ -2123,7 +2632,15 @@ function renderMonitor() {
   $('#monReuse').disabled = !j.form;
   $('#monRerun').disabled = !j.form;
   $('#monLogs').disabled = false;
+  $('#monCli').disabled = false;
   $('#monCancel').classList.toggle('hidden', !(j.status === 'running' || j.status === 'queued'));
+
+  const spBtn = $('#monSecondPass');
+  if (spBtn) {
+    const canSend = j.status === 'done' && /\.safetensors$/i.test(String(j.outputPath || ''));
+    spBtn.classList.toggle('hidden', !canSend);
+    spBtn.disabled = !canSend;
+  }
 
   const dl = $('#monDownload');
   if (j.outputUrl) {
@@ -2147,6 +2664,10 @@ function tickWallTimers() {
     if (j.id === S.monitorJobId) {
       const m = $('#mWall');
       if (m) m.textContent = text;
+    }
+    if (j.id === cliModalJobId) {
+      const ce = $('#cliElapsed');
+      if (ce) ce.textContent = text;
     }
     const cell = document.querySelector(`#jobList [data-jobwall="${CSS.escape(j.id)}"]`);
     if (cell) cell.textContent = text;
@@ -2306,9 +2827,8 @@ function reuseJob(j, randSeedAndRun) {
   delete f.outputPath;
   delete f._errors;
   S.scenario = f.scenario || j.scenario || 't2v';
-  $$('[data-scn]').forEach((b) => b.classList.toggle('on', b.dataset.scn === S.scenario));
-  const scn = S.schema.scenarios.find((s) => s.id === S.scenario);
-  if (scn) $('#scenarioDesc').textContent = scn.hint || scn.desc;
+  const scnSel = $('#scenarioSelect');
+  if (scnSel) scnSel.value = S.scenario;
 
   S.refs = Array.isArray(f.refs)
     ? f.refs.map((r) => ({
@@ -2410,6 +2930,7 @@ function attachStream(id) {
       if (d.preview && !d.job.outputUrl) renderLivePreview(id, d.preview);
     }
     if (modalJobId === id) fillModal(d.job, d.logs);
+    if (cliModalJobId === id) fillCliModal(d.job, d.cli);
   });
   es.addEventListener('update', (ev) => {
     const j = JSON.parse(ev.data);
@@ -2417,6 +2938,7 @@ function attachStream(id) {
     renderJobs();
     if (S.monitorJobId === id) renderMonitor();
     if (modalJobId === id) fillModal(j, null);
+    if (cliModalJobId === id) fillCliModal(j, null);
     if (j.status === 'done') {
       toast('任务已完成', 'ok');
       if ((j.kind || 'render') === 'render') loadOutputs();
@@ -2443,11 +2965,16 @@ function attachStream(id) {
     renderJobs();
     if (S.monitorJobId === id) renderMonitor();
     if (modalJobId === id) setLiveProgress(j);
+    if (cliModalJobId === id) renderCliMeta(j);
   });
   es.addEventListener('log', (ev) => {
     const d = JSON.parse(ev.data);
     if (modalJobId === id) appendLog(d.entry);
     if (S.monitorJobId === id) appendLogTo($('#monInlineLog'), d.entry, false);
+  });
+  es.addEventListener('cli', (ev) => {
+    const d = JSON.parse(ev.data);
+    if (cliModalJobId === id) appendCliLine(d.entry);
   });
   es.addEventListener('preview', (ev) => {
     const p = JSON.parse(ev.data);
@@ -2652,27 +3179,118 @@ function setLiveProgress(j) {
 function appendLogTo(pre, entry, noScroll) {
   if (!pre) return;
   const nearBottom = (pre.scrollHeight - pre.scrollTop - pre.clientHeight) < 48;
-  const div = document.createElement('div');
-  div.className = 'l-' + (entry.level || 'info');
-  div.textContent = entry.text;
-  pre.appendChild(div);
+  if (entry.replace && pre.lastElementChild) {
+    pre.lastElementChild.className = 'l-' + (entry.level || 'info');
+    pre.lastElementChild.textContent = entry.text;
+  } else {
+    const div = document.createElement('div');
+    div.className = 'l-' + (entry.level || 'info');
+    div.textContent = entry.text;
+    pre.appendChild(div);
+    while (pre.childElementCount > 1500) pre.removeChild(pre.firstChild);
+  }
   if (!noScroll && nearBottom) pre.scrollTop = pre.scrollHeight;
-  while (pre.childElementCount > 1500) pre.removeChild(pre.firstChild);
 }
 
 function appendLog(entry, noScroll) {
   const pre = $('#modalLog');
-  const div = document.createElement('div');
-  div.className = 'l-' + (entry.level || 'info');
-  div.textContent = entry.text;
-  pre.appendChild(div);
+  if (entry.replace && pre.lastElementChild) {
+    pre.lastElementChild.className = 'l-' + (entry.level || 'info');
+    pre.lastElementChild.textContent = entry.text;
+  } else {
+    const div = document.createElement('div');
+    div.className = 'l-' + (entry.level || 'info');
+    div.textContent = entry.text;
+    pre.appendChild(div);
+    while (pre.childElementCount > 3000) pre.removeChild(pre.firstChild);
+  }
   if ($('#logAutoScroll').checked && !noScroll) pre.scrollTop = pre.scrollHeight;
-  while (pre.childElementCount > 3000) pre.removeChild(pre.firstChild);
 }
 
 function closeModal() {
   $('#jobModal').classList.add('hidden');
   modalJobId = null;
+}
+
+let cliModalJobId = null;
+
+async function openCliModal(id) {
+  cliModalJobId = id;
+  $('#cliModal').classList.remove('hidden');
+  try {
+    const r = await api('/api/jobs/' + id);
+    S.jobs.set(id, r.job);
+    fillCliModal(r.job, r.cli || []);
+    if (r.job.status === 'running') attachStream(id);
+  } catch (e) {
+    toast('无法加载 CLI 实况：' + e.message, 'err');
+  }
+}
+
+function renderCliMeta(j) {
+  const st = j.state || {};
+  const statusMap = { queued: '排队中', running: '运行中', done: '完成', failed: '失败', cancelled: '已取消' };
+  const phaseName = {
+    queued: '排队中', starting: '加载模型', loading: '加载模型', ready: '就绪',
+    prompt: '编码提示词', encode: '编码提示词', sampling: 'DiT 采样', decode: 'VAE 解码',
+    done: '已完成', failed: '失败', cancelled: '已取消',
+  };
+  const stepTxt = st.step && st.totalSteps ? `${st.step}/${st.totalSteps}` : `${Math.round(j.status === 'done' ? 100 : (j.progress || 0))}%`;
+  const parts = [
+    `<span class="job-status ${esc(j.status || '')}">${esc(statusMap[j.status] || j.status)}</span>`,
+    j.pid ? `<span>PID <b>${esc(j.pid)}</b></span>` : '<span>PID <b>—</b></span>',
+    `<span>用时 <b id="cliElapsed">${esc(fmtSec(j.elapsedSec || 0))}</b></span>`,
+    `<span>阶段 <b>${esc(phaseName[j.phase] || j.phase || '—')}</b></span>`,
+    `<span>进度 <b>${esc(stepTxt)}</b></span>`,
+  ];
+  if (st.secPerStep) parts.push(`<span>单步 <b>${esc(st.secPerStep.toFixed(2))} s</b></span>`);
+  if (st.vram) parts.push(`<span>显存 <b>${esc(st.vram.usedGb)}/${esc(st.vram.totalGb)} GB</b></span>`);
+  if (j.exitCode !== null && j.exitCode !== undefined) parts.push(`<span>退出码 <b>${esc(j.exitCode)}</b></span>`);
+  $('#cliMeta').innerHTML = parts.join('');
+}
+
+function fillCliModal(j, cliLines) {
+  $('#cliModalTitle').textContent = 'CLI 实况 · ' + (j.id || '').slice(-8);
+  renderCliMeta(j);
+  if (cliLines) {
+    const pre = $('#cliLog');
+    pre.innerHTML = '';
+    if (!cliLines.length) {
+      appendCliLine({ text: '暂无实时 CLI 输出（旧任务或历史记录仅保留结构化日志，新任务启动后将实时流式显示）', stream: 'err', partial: false }, true);
+    } else {
+      for (const e of cliLines) appendCliLine(e, true);
+    }
+    pre.scrollTop = pre.scrollHeight;
+  }
+  $('#cliCancel').classList.toggle('hidden', !(j.status === 'running' || j.status === 'queued'));
+}
+
+function appendCliLine(entry, noScroll) {
+  const pre = $('#cliLog');
+  if (!pre || !entry) return;
+  const stream = entry.stream || 'out';
+  const cls = stream === 'cmd' ? 'l-cmd' : stream === 'err' ? 'l-stderr' : 'l-info';
+  const last = pre.lastElementChild;
+  const txt = entry.text === '' ? '\n' : entry.text;
+  if (last && last.dataset.partial === '1' && last.dataset.stream === stream) {
+    last.className = cls;
+    last.dataset.partial = entry.partial ? '1' : '0';
+    last.textContent = txt;
+  } else {
+    const div = document.createElement('div');
+    div.className = cls;
+    div.dataset.stream = stream;
+    if (entry.partial) div.dataset.partial = '1';
+    div.textContent = txt;
+    pre.appendChild(div);
+    while (pre.childElementCount > 20000) pre.removeChild(pre.firstChild);
+  }
+  if ($('#cliAutoScroll').checked && !noScroll) pre.scrollTop = pre.scrollHeight;
+}
+
+function closeCliModal() {
+  $('#cliModal').classList.add('hidden');
+  cliModalJobId = null;
 }
 
 let deleteJobId = null;
@@ -2797,17 +3415,30 @@ async function clearQueuedJobs() {
 // ─────────────────────────────────────────────────────────
 function resolveMediaPreview(val) {
   const norm = String(val || '').replace(/\\/g, '/');
-  const up = Array.isArray(S.uploads) ? S.uploads.find((u) => u && String(u.path || '').replace(/\\/g, '/') === norm) : null;
+  const normLow = norm.toLowerCase();
+  const up = Array.isArray(S.uploads) ? S.uploads.find((u) => u && String(u.path || '').replace(/\\/g, '/').toLowerCase() === normLow) : null;
   if (up) return { url: up.url || ('/uploads/' + encodeURIComponent(up.stored || up.name)), kind: up.kind || 'file', name: up.name };
   const outDir = S.schema && S.schema.config && S.schema.config.outputDir
     ? S.schema.config.outputDir.replace(/\\/g, '/').replace(/\/$/, '') : '';
   if (outDir && Array.isArray(S.outputs)) {
-    const out = S.outputs.find((o) => o && (outDir + '/' + o.name) === norm);
+    const out = S.outputs.find((o) => o && (outDir + '/' + o.name).toLowerCase() === normLow);
     if (out) return { url: out.url, kind: out.kind || 'file', name: out.name };
   }
   const kind = /\.(png|jpe?g|webp|gif|bmp)$/i.test(norm) ? 'image'
-    : /\.(mp4|mov|webm|mkv|avi)$/i.test(norm) ? 'video' : 'file';
-  return { url: '', kind, name: norm.split('/').pop() || val };
+    : /\.(mp4|mov|webm|mkv|avi)$/i.test(norm) ? 'video'
+    : /\.(wav|mp3|flac|ogg|m4a|aac|opus)$/i.test(norm) ? 'audio' : 'file';
+  const name = norm.split('/').pop() || val;
+  const upDir = S.schema && S.schema.config && S.schema.config.uploadDir
+    ? S.schema.config.uploadDir.replace(/\\/g, '/').replace(/\/$/, '') : '';
+  if (upDir && normLow.startsWith(upDir.toLowerCase() + '/')) {
+    const rel = norm.slice(upDir.length + 1);
+    return { url: '/uploads/' + rel.split('/').map(encodeURIComponent).join('/'), kind, name };
+  }
+  if (outDir && normLow.startsWith(outDir.toLowerCase() + '/')) {
+    const rel = norm.slice(outDir.length + 1);
+    return { url: '/files/' + rel.split('/').map(encodeURIComponent).join('/'), kind, name };
+  }
+  return { url: '', kind, name };
 }
 
 function getFileLibraryItems(accept, limit = 24) {
@@ -2998,9 +3629,9 @@ function renderUploads() {
   $('#uploadList').innerHTML = list.map((f) => {
     const idx = S.uploads.indexOf(f);
     const url = '/uploads/' + encodeURIComponent(f.stored || f.name);
-    const thumb = f.kind === 'image' ? `<img src="${url}" alt="${esc(f.name)}" loading="lazy">`
-      : f.kind === 'video' ? `<video src="${url}" muted preload="metadata" playsinline></video>`
-      : `<div class="ph">${esc(UPLOAD_KIND_LABEL[f.kind] || '文件')}</div>`;
+    const thumb = f.kind === 'image' ? `<img src="${url}" alt="${esc(f.name)}" loading="lazy" data-name="${esc(f.name)}" onerror="window.__thumbErr(this,'image')">`
+      : f.kind === 'video' ? `<video src="${url}" muted preload="metadata" playsinline data-name="${esc(f.name)}" onerror="window.__thumbErr(this,'video')"></video>`
+      : mediaPlaceholderHtml(f.kind || 'file', f.name);
     const firstBtn = f.kind === 'image'
       ? `<button type="button" class="btn ghost sm" data-setfirst="${idx}" title="设为首帧关键帧">首帧</button>`
       : '';
@@ -3300,7 +3931,8 @@ function syncEngineUI(resident) {
   const vramText = vramUsedMb != null
     ? `${(vramUsedMb / 1024).toFixed(1)}/${(r.vramTotalMb / 1024).toFixed(0)}G`
     : '';
-  const stateLabel = r.state === 'ready' ? (vramText ? `就绪 ${vramText}` : '就绪')
+  const stateLabel = r.state === 'ready'
+    ? (r.vramLoaded === false ? '待命(已休眠)' : (vramText ? `就绪 ${vramText}` : '就绪'))
     : r.state === 'starting' ? '加载中…'
     : r.state === 'error' ? '异常'
     : '未启动';
@@ -3318,6 +3950,9 @@ function syncEngineUI(resident) {
       `端口：127.0.0.1:${r.port || 8765} · PID：${r.pid || '—'}`,
       `模型：${ckName}`,
     ];
+    if (r.state === 'ready') {
+      lines.push(`显存驻留：${r.vramLoaded === false ? '已休眠（下次请求自动恢复）' : '已加载'}${r.idleUnloadSeconds > 0 ? ` · 空闲 ${r.idleUnloadSeconds}s 卸载` : ''}`);
+    }
     if (r.vramFreeMb != null && r.vramTotalMb != null) {
       lines.push(`显存可用：${r.vramFreeMb} / ${r.vramTotalMb} MB`);
     }
@@ -3420,7 +4055,7 @@ function switchTab(name) {
 
 function bindGlobal() {
   $$('.vtab').forEach((t) => t.addEventListener('click', () => switchTab(t.dataset.tab)));
-  const hashMap = { monitor: 'monitor', outputs: 'gallery', gallery: 'gallery', uploads: 'uploads', refmod: 'refmod', quantize: 'quantize' };
+  const hashMap = { monitor: 'monitor', outputs: 'gallery', gallery: 'gallery', uploads: 'uploads', refmod: 'refmod', quantize: 'quantize', decode: 'decode', pull: 'pull' };
   const h = hashMap[location.hash.replace('#', '')];
   if (h) switchTab(h);
 
@@ -3499,6 +4134,8 @@ function bindGlobal() {
   };
   $('#btnStartResident').addEventListener('click', async () => {
     try {
+      const idleSec = Number($('#resIdleUnload')?.value || 0);
+      const startFree = !!$('#resStartFree')?.checked;
       const r = await api('/api/resident/start', {
         method: 'POST',
         body: JSON.stringify({
@@ -3506,6 +4143,8 @@ function bindGlobal() {
           textEncoder: S.form.textEncoder || '',
           vramBudget: S.form.vramBudget || '',
           preloadCodecs: S.form.preloadCodecs || '',
+          startFree,
+          idleUnloadSeconds: idleSec,
         }),
       });
       if (S.status) S.status.resident = r.resident;
@@ -3605,9 +4244,39 @@ function bindGlobal() {
   });
 
   // 监控台底部按钮
+  const spBtn = $('#monSecondPass');
+  if (spBtn) {
+    spBtn.addEventListener('click', () => {
+      const j = S.jobs.get(S.monitorJobId);
+      if (!j || !j.outputPath) return;
+      const k = (j.form && j.form.stopAfterStep) || '';
+      S.form.stopAfterStep = '';
+      S.form.stopPreview = false;
+      S.form.latentUpscaler = '';
+      S.form.latentUpscalerSpec = '';
+      S.form.canvas = j.outputPath;
+      S.form.resumeStep = k || '';
+      S.form.denoise = '';
+      S.openGroups.inpaint = true;
+      renderForm();
+      schedulePreview();
+      toast(k ? `已送入 --canvas + --resume-step ${k} 无损续跑` : '已送入 --canvas 续跑', 'ok');
+    });
+  }
   $('#monReuse').addEventListener('click', () => reuseJob(S.jobs.get(S.monitorJobId), false));
   $('#monRerun').addEventListener('click', () => reuseJob(S.jobs.get(S.monitorJobId), true));
   $('#monLogs').addEventListener('click', () => { if (S.monitorJobId) openJobModal(S.monitorJobId); });
+  $('#monCli').addEventListener('click', () => { if (S.monitorJobId) openCliModal(S.monitorJobId); });
+  $('#cliClear').addEventListener('click', () => { $('#cliLog').innerHTML = ''; });
+  $('#cliCopyCmd').addEventListener('click', () => {
+    const j = S.jobs.get(cliModalJobId);
+    if (j && j.cmd) navigator.clipboard.writeText(j.cmd).then(() => toast('已复制命令', 'ok'));
+  });
+  $('#cliCancel').addEventListener('click', async () => {
+    if (!cliModalJobId) return;
+    try { await api(`/api/jobs/${cliModalJobId}/cancel`, { method: 'POST' }); toast('已请求取消'); }
+    catch (e) { toast('取消失败：' + e.message, 'err'); }
+  });
   $('#monCancel').addEventListener('click', async () => {
     if (!S.monitorJobId) return;
     try { await api(`/api/jobs/${S.monitorJobId}/cancel`, { method: 'POST' }); toast('已请求取消'); }
@@ -3727,7 +4396,7 @@ function bindGlobal() {
     const v = pop.querySelector('video');
     if (v) v.pause();
   };
-  $('#paramForm').addEventListener('mouseover', (e) => {
+  const onRefThumbOver = (e) => {
     const thumb = e.target.closest('.ref-thumb');
     const media = thumb && thumb.querySelector('img, video');
     const src = media && (media.currentSrc || media.getAttribute('src'));
@@ -3769,13 +4438,60 @@ function bindGlobal() {
     }
     pop.classList.remove('hidden');
     place();
-  });
-  $('#paramForm').addEventListener('mouseout', (e) => {
+  };
+  const onRefThumbOut = (e) => {
     const thumb = e.target.closest('.ref-thumb');
     if (!thumb || (e.relatedTarget && thumb.contains(e.relatedTarget))) return;
     hideRefHoverPop();
+  };
+  [$('#paramForm'), $('#createForm')].filter(Boolean).forEach((el) => {
+    el.addEventListener('mouseover', onRefThumbOver);
+    el.addEventListener('mouseout', onRefThumbOut);
   });
   window.addEventListener('scroll', hideRefHoverPop, true);
+
+  // 右侧技术参数栏折叠/展开（持久化）
+  const setLeftCollapsed = (collapsed) => {
+    $('#app').classList.toggle('left-collapsed', !!collapsed);
+    $('#btnRailParams')?.classList.toggle('on', !collapsed);
+    try { localStorage.setItem('tela.leftCollapsed', collapsed ? '1' : '0'); } catch (_) {}
+  };
+  try {
+    if (localStorage.getItem('tela.leftCollapsed') === '1') setLeftCollapsed(true);
+  } catch (_) {}
+  $('#btnCollapseLeft')?.addEventListener('click', () => setLeftCollapsed(true));
+  $('#rightRail')?.addEventListener('click', (e) => {
+    if (e.target.closest('#btnRailParams')) {
+      setLeftCollapsed(!$('#app').classList.contains('left-collapsed'));
+    }
+  });
+
+  // 文本框底部居中细拖拽条
+  document.addEventListener('pointerdown', (e) => {
+    const handle = e.target.closest('.ta-resizer');
+    if (!handle) return;
+    const ta = document.getElementById(handle.dataset.resizeFor);
+    if (!ta) return;
+    e.preventDefault();
+    const startY = e.clientY;
+    const startH = ta.offsetHeight;
+    const minH = parseFloat(getComputedStyle(ta).minHeight) || 76;
+    handle.classList.add('dragging');
+    const promptField = ta.closest('#createForm [data-field="prompt"]');
+    const onMove = (ev) => {
+      if (promptField) promptField.classList.add('manual-h');
+      ta.style.height = `${Math.max(minH, Math.min(600, startH + (ev.clientY - startY)))}px`;
+    };
+    const onUp = () => {
+      handle.classList.remove('dragging');
+      window.removeEventListener('pointermove', onMove);
+      window.removeEventListener('pointerup', onUp);
+      window.removeEventListener('pointercancel', onUp);
+    };
+    window.addEventListener('pointermove', onMove);
+    window.addEventListener('pointerup', onUp);
+    window.addEventListener('pointercancel', onUp);
+  });
 
   // 弹层与快捷键
   document.addEventListener('click', (e) => {
@@ -3785,6 +4501,7 @@ function bindGlobal() {
     }
     if (e.target.dataset && e.target.dataset.close !== undefined) {
       closeModal();
+      closeCliModal();
       closePreviewModal();
       $('#queueModal').classList.add('hidden');
       $('#refLibModal').classList.add('hidden');
@@ -3821,6 +4538,7 @@ function bindGlobal() {
         return;
       }
       closeModal();
+      closeCliModal();
       closePreviewModal();
       $('#queueModal').classList.add('hidden');
       $('#refLibModal').classList.add('hidden');
@@ -3978,7 +4696,12 @@ function initRightRail() {
   syncTopbarOffset();
   window.addEventListener('resize', syncTopbarOffset);
 
-  rail.innerHTML = RIGHT_RAIL_TABS.map((t) => (
+  const paramsOpen = !$('#app')?.classList.contains('left-collapsed');
+  const paramsBtnHtml = `<button type="button" class="rail-btn rail-params-btn${paramsOpen ? ' on' : ''}" id="btnRailParams" title="展开/收起技术参数栏">`
+    + `<svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><line x1="4" y1="21" x2="4" y2="14"/><line x1="4" y1="10" x2="4" y2="3"/><line x1="12" y1="21" x2="12" y2="12"/><line x1="12" y1="8" x2="12" y2="3"/><line x1="20" y1="21" x2="20" y2="16"/><line x1="20" y1="12" x2="20" y2="3"/><line x1="1" y1="14" x2="7" y2="14"/><line x1="9" y1="8" x2="15" y2="8"/><line x1="17" y1="16" x2="23" y2="16"/></svg>`
+    + `<span>参数</span></button>`;
+
+  rail.innerHTML = paramsBtnHtml + RIGHT_RAIL_TABS.map((t) => (
     `<button type="button" class="rail-btn" data-rail="${esc(t.id)}" title="${esc(t.title)}">`
     + `${t.icon}<span>${esc(t.label)}</span></button>`
   )).join('');
@@ -4016,6 +4739,11 @@ function syncActiveTplUI() {
   const bar = $('#activeTplBar');
   if (!bar) return;
   const tpl = S.activeTemplateId ? S.templates.find((t) => t.id === S.activeTemplateId) : null;
+  const tplScn = tpl ? (tpl.scenario || tpl.snapshot?.scenario) : '';
+  if (tplScn && tplScn !== S.scenario) {
+    S.activeTemplateId = null;
+    S.activeTemplateName = '';
+  }
   const name = tpl ? tpl.name : S.activeTemplateName;
   if (!S.activeTemplateId || !name) {
     bar.classList.add('hidden');

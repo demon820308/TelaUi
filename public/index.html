@@ -11,11 +11,18 @@
 
   <!-- 顶栏 -->
   <header class="topbar">
-    <div class="brand">
-      <span class="logo" aria-hidden="true"></span>
-      <div>
-        <h1>TelaUi 控制台</h1>
-        <p class="sub" id="buildInfo">加载中…</p>
+    <div class="topbar-left">
+      <div class="brand">
+        <span class="logo" aria-hidden="true"></span>
+        <div>
+          <h1>TelaUi 控制台</h1>
+          <p class="sub" id="buildInfo">加载中…</p>
+        </div>
+      </div>
+      <div class="topbar-mode">
+        <span class="topbar-mode-div" aria-hidden="true"></span>
+        <label class="topbar-mode-lbl" for="scenarioSelect">模式</label>
+        <select id="scenarioSelect" class="topbar-mode-sel" aria-label="生成模式"></select>
       </div>
     </div>
     <div class="sysinfo" id="sysInfo">
@@ -31,6 +38,21 @@
             <span class="res-pop-badge" id="resPopState">未启动</span>
           </div>
           <div class="res-pop-meta" id="resPopMeta"></div>
+          <div class="res-pop-opts">
+            <label class="res-pop-opt">
+              <span>空闲卸载</span>
+              <select id="resIdleUnload" title="tela serve --idle-unload-seconds（默认 0 不自动卸载）">
+                <option value="0">关闭 (默认)</option>
+                <option value="300">5 分钟</option>
+                <option value="600">10 分钟</option>
+                <option value="1800">30 分钟</option>
+              </select>
+            </label>
+            <label class="res-pop-check" title="tela serve --start-free（启动时不预占显存，首次请求再加载）">
+              <input type="checkbox" id="resStartFree">
+              <span>按需加载 (--start-free)</span>
+            </label>
+          </div>
           <div class="res-pop-err hidden" id="resPopErr"></div>
           <div class="res-pop-actions">
             <button type="button" class="btn sm" id="btnPopStartResident">启动常驻</button>
@@ -46,38 +68,14 @@
   </header>
 
   <div class="studio">
-    <!-- 左侧：紧凑生成设置 -->
-    <aside class="settings-pane" id="mainPanel">
+    <!-- 左侧：高频创作面板（参考素材 + 提示词/分镜 + 生成按钮） -->
+    <aside class="create-pane" id="createPanel">
       <div class="pane-head">
-        <h2>生成设置 <span>Render Settings</span></h2>
-        <button type="button" class="link-btn" id="btnRefreshModels">刷新模型</button>
+        <h2>创作面板 <span>Prompt &amp; Refs</span></h2>
       </div>
-      <button type="button" class="active-tpl-bar hidden" id="activeTplBar" title="当前使用的模板（点击打开模板抽屉）"></button>
-
-      <div class="settings-scroll">
-        <div class="engine-box">
-          <div class="sec-label">推理方式 <span>Engine Mode</span></div>
-          <div class="engine-row">
-            <select id="f_engineMode">
-              <option value="hud">实时预览 (CLI HUD)</option>
-              <option value="resident">常驻推理 (Resident)</option>
-              <option value="cold">独立进程 (Cold Start)</option>
-            </select>
-            <button type="button" class="btn sm hidden" id="btnStartResident" title="预热启动 tela serve 常驻进程">启动常驻</button>
-            <button type="button" class="btn sm hidden" id="btnFreeResident" title="调用 /free 热卸载显存并保留常驻进程" disabled>释放显存</button>
-            <button type="button" class="btn sm hidden" id="btnReleaseResident" title="终止 tela serve 常驻进程" disabled>停止进程</button>
-          </div>
-          <div class="mode-hint" id="engineDesc">显示 Tela 采样进度、显存和预览图。每次生成启动独立进程。</div>
-        </div>
-
-        <div class="sec-label">生成模式 <span>Video Mode</span></div>
-        <div class="mode-grid" id="scenarioGrid"></div>
-        <div class="mode-hint" id="scenarioDesc"></div>
-
-        <!-- 动态核心参数 + 折叠高级参数 -->
-        <form id="paramForm" autocomplete="off"></form>
+      <div class="create-scroll">
+        <div id="createForm"></div>
       </div>
-
       <div class="settings-foot">
         <div class="issues" id="issues"></div>
         <pre class="cmd hidden" id="cmdPreview">tela render</pre>
@@ -91,7 +89,7 @@
       </div>
     </aside>
 
-    <!-- 右侧：生成监控主舞台 -->
+    <!-- 中间：生成监控主舞台 -->
     <main class="monitor-pane">
       <div class="pane-head">
         <div class="mon-title">
@@ -102,6 +100,8 @@
             <button class="vtab" data-tab="uploads" role="tab">素材库 <em id="cntUploads">0</em></button>
             <button class="vtab" data-tab="refmod" role="tab">RefMod <em id="cntRefmods">0</em></button>
             <button class="vtab" data-tab="quantize" role="tab">模型量化</button>
+            <button class="vtab" data-tab="decode" role="tab">无损解码</button>
+            <button class="vtab" data-tab="pull" role="tab">配方拉取</button>
           </nav>
         </div>
         <span class="mon-badge idle" id="monStatusBadge">待机</span>
@@ -117,10 +117,6 @@
         </div>
 
         <div class="mon-progress">
-          <div class="mp-top">
-            <span class="mp-state" id="monPhase">待机</span>
-            <span class="mp-step" id="monStepInfo">—</span>
-          </div>
           <div class="stepper" id="monStepper">
             <div class="step" data-st="loading"><b>加载</b><span>Load</span></div>
             <div class="step" data-st="encode"><b>编码</b><span>Encode</span></div>
@@ -142,16 +138,19 @@
 
         <div class="mon-extra" id="monExtra"></div>
         <div class="mon-acts">
+          <button type="button" class="btn sm hidden" id="monSecondPass">送入二采</button>
           <button type="button" class="btn sm" id="monReuse" disabled>复用此任务设置</button>
           <button type="button" class="btn sm" id="monRerun" disabled>换种子重跑</button>
           <a class="btn sm disabled" id="monDownload" download>下载成片</a>
           <button type="button" class="btn cancel-btn sm hidden" id="monCancel">取消任务</button>
           <button type="button" class="link-btn" id="monLogs" disabled>完整日志 ↗</button>
+          <button type="button" class="link-btn" id="monCli" disabled>CLI 实况 ↗</button>
         </div>
 
         <details class="mon-details" open>
           <summary>实时日志 <span>Live Log</span></summary>
           <pre class="log inline-log" id="monInlineLog"></pre>
+          <div class="ta-resizer" data-resize-for="monInlineLog" title="拖拽调整高度"></div>
         </details>
 
         <details class="mon-details">
@@ -208,7 +207,54 @@
       <div class="mon-body hidden" id="tab-quantize">
         <div id="quantizePanel" class="tool-panel"></div>
       </div>
+
+      <!-- 视图 7：无损拼接解码 (tela decode) -->
+      <div class="mon-body hidden" id="tab-decode">
+        <div id="decodePanel" class="tool-panel"></div>
+      </div>
+
+      <!-- 视图 8：官方模型配方拉取 (tela pull) -->
+      <div class="mon-body hidden" id="tab-pull">
+        <div id="pullPanel" class="tool-panel"></div>
+      </div>
     </main>
+
+    <!-- 右侧：技术参数（低频 · 可折叠） -->
+    <aside class="settings-pane" id="mainPanel">
+      <div class="pane-head">
+        <h2>技术参数 <span>Render</span></h2>
+        <div class="pane-head-acts">
+          <button type="button" class="link-btn" id="btnRefreshModels">刷新模型</button>
+          <button type="button" class="btn ghost sm pane-collapse-btn" id="btnCollapseLeft" title="收起技术参数栏" aria-label="收起">收起</button>
+        </div>
+      </div>
+      <button type="button" class="active-tpl-bar hidden" id="activeTplBar" title="当前使用的模板（点击打开模板抽屉）"></button>
+
+      <div class="settings-scroll">
+        <!-- 动态技术参数 + 折叠高级参数 -->
+        <form id="paramForm" autocomplete="off"></form>
+      </div>
+    </aside>
+  </div>
+
+  <!-- 推理方式配置块（默认隐藏宿主，打开「设置」弹层时挂载进设置面板） -->
+  <div class="hidden" id="engineHost">
+    <div class="setup-section engine-box" id="engineBox">
+      <div class="setup-label-row">
+        <label class="setup-label" for="f_engineMode">推理方式 (Engine Mode)</label>
+      </div>
+      <div class="engine-row">
+        <select id="f_engineMode" class="setup-select">
+          <option value="hud">实时预览 (CLI HUD)</option>
+          <option value="resident">常驻推理 (Resident)</option>
+          <option value="cold">独立进程 (Cold Start)</option>
+        </select>
+        <button type="button" class="btn sm hidden" id="btnStartResident" title="预热启动 tela serve 常驻进程">启动常驻</button>
+        <button type="button" class="btn sm hidden" id="btnFreeResident" title="调用 /free 热卸载显存并保留常驻进程" disabled>释放显存</button>
+        <button type="button" class="btn sm hidden" id="btnReleaseResident" title="终止 tela serve 常驻进程" disabled>停止进程</button>
+      </div>
+      <div class="mode-hint" id="engineDesc">显示 Tela 采样进度、显存和预览图。每次生成启动独立进程。</div>
+    </div>
   </div>
 
   <!-- 底部全宽：任务历史表格 -->
@@ -267,6 +313,7 @@
           <label class="check"><input type="checkbox" id="logAutoScroll" checked> 自动滚动</label>
         </div>
         <pre class="log" id="modalLog"></pre>
+        <div class="ta-resizer" data-resize-for="modalLog" title="拖拽调整高度"></div>
       </div>
       <div class="modal-f">
         <button class="btn ghost" id="modalReuse">复用参数</button>
@@ -274,6 +321,34 @@
         <button class="btn cancel-btn" id="modalCancel">取消任务</button>
         <button class="btn ghost" id="modalCopy">复制命令</button>
         <button class="btn danger" id="modalDelete">删除任务</button>
+      </div>
+    </div>
+  </div>
+
+  <!-- 实时 tela CLI 运行状况弹层 -->
+  <div class="modal hidden" id="cliModal">
+    <div class="modal-backdrop" data-close></div>
+    <div class="modal-box wide" role="dialog" aria-modal="true" aria-labelledby="cliModalTitle">
+      <div class="modal-h">
+        <h3 id="cliModalTitle">CLI 实况</h3>
+        <button class="btn ghost sm" data-close aria-label="关闭">关闭</button>
+      </div>
+      <div class="modal-body">
+        <div class="cli-meta" id="cliMeta"></div>
+        <div class="log-head">
+          <h4>实时 stdout / stderr 输出</h4>
+          <div style="display:flex;gap:10px;align-items:center">
+            <label class="check"><input type="checkbox" id="cliAutoScroll" checked> 自动滚动</label>
+            <button type="button" class="btn ghost sm" id="cliClear">清屏</button>
+          </div>
+        </div>
+        <pre class="log cli-log" id="cliLog"></pre>
+        <div class="ta-resizer" data-resize-for="cliLog" title="拖拽调整高度"></div>
+      </div>
+      <div class="modal-f">
+        <button class="btn ghost" id="cliCopyCmd">复制命令</button>
+        <button class="btn cancel-btn hidden" id="cliCancel">取消任务</button>
+        <button class="btn ghost" data-close>关闭</button>
       </div>
     </div>
   </div>

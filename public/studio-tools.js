@@ -41,6 +41,37 @@
     },
     quantCmd: 'tela quantize',
     quantIssues: [],
+
+    latents: [],
+    decodeForm: {
+      inputs: [],
+      output: 'stitched.mp4',
+      overlap: 'auto',
+      crf: 16,
+      pixFmt: 'yuv420p',
+      videoCodec: 'libx264',
+      videoPreset: '',
+      vaeDecQuant: '',
+      vramBudget: 'auto',
+      device: 0,
+      offline: false,
+    },
+    decodeCmd: 'tela decode',
+    decodeIssues: [],
+
+    pullRecipes: [],
+    pullAvailable: false,
+    pullWriteDir: '',
+    pullForm: {
+      recipe: 'ref2va',
+      gpu: 'auto',
+      quants: {},
+      hfEndpoint: '',
+      hfToken: '',
+      offline: false,
+    },
+    pullCmd: 'tela pull ref2va --gpu auto --yes',
+    pullIssues: [],
   };
 
   function serializeShots(arr) {
@@ -356,7 +387,10 @@
         </div>
         <div class="field">
           <label>镜头提示词 (prompt) <span class="req">*</span></label>
-          <textarea data-sh-key="prompt" data-sh-i="${i}" placeholder="描述该镜头的画面、运动与声音">${esc(sh.prompt || '')}</textarea>
+          <div>
+            <textarea id="toolShotPrompt_${i}" data-sh-key="prompt" data-sh-i="${i}" placeholder="描述该镜头的画面、运动与声音">${esc(sh.prompt || '')}</textarea>
+            <div class="ta-resizer" data-resize-for="toolShotPrompt_${i}" title="拖拽调整高度"></div>
+          </div>
         </div>
         <div class="row-2">
           <div class="field">
@@ -759,19 +793,408 @@
     };
   }
 
+  // ─────────────────────────────────────────────────────────
+  // 4. 无损 Latent 拼接解码 (tela decode, v0.6.0+)
+  // ─────────────────────────────────────────────────────────
+  async function refreshLatents() {
+    const B = getBridge();
+    try {
+      const r = await B.api('/api/latents');
+      T.latents = r.files || [];
+      if (B.S) B.S.latents = T.latents;
+      renderDecodePanel();
+    } catch (_) { /* 保持已有列表 */ }
+  }
+
+  let decodePrevTimer = null;
+  function scheduleDecodePreview() {
+    clearTimeout(decodePrevTimer);
+    decodePrevTimer = setTimeout(updateDecodePreview, 120);
+  }
+
+  async function updateDecodePreview() {
+    const B = getBridge();
+    try {
+      const r = await B.api('/api/decode/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ form: T.decodeForm }),
+      });
+      T.decodeCmd = r.cmd;
+      T.decodeIssues = [...(r.errors || []).map((x) => ({ k: 'err', m: x.msg })), ...(r.warnings || []).map((x) => ({ k: 'warn', m: x.msg }))];
+      const cmdEl = B.$('#decCmdPreview');
+      if (cmdEl) cmdEl.textContent = T.decodeCmd;
+      const issEl = B.$('#decIssues');
+      if (issEl) issEl.innerHTML = T.decodeIssues.map((i) => `<div class="issue ${i.k}"><span>${B.esc(i.m)}</span></div>`).join('');
+    } catch (_) {}
+  }
+
+  function renderDecodePanel() {
+    const B = getBridge();
+    const root = B.$('#decodePanel');
+    if (!root) return;
+    const esc = B.esc;
+    const df = T.decodeForm;
+    const caps = (B.S.status && B.S.status.capabilities) || {};
+    const vaeDecOpts = (B.S.schema && B.S.schema.quantParts && B.S.schema.quantParts['vae-video-dec']) || ['int8', 'int8:bf16', 'int4', 'fp16'];
+
+    const segRows = df.inputs.map((seg, i) => `
+      <div class="refmod-row">
+        <input type="text" data-dec-path="${i}" value="${esc(seg.path || '')}" placeholder="输入 .safetensors 路径">
+        <input type="text" data-dec-ov="${i}" value="${esc(seg.overlap || '')}" placeholder="${i === 0 ? '首段无需重叠' : 'auto 或 5+17k'}" ${i === 0 ? 'disabled' : ''}>
+        <div class="tool-acts">
+          <button type="button" class="btn ghost icon sm" data-dec-up="${i}" ${i === 0 ? 'disabled' : ''} title="上移">↑</button>
+          <button type="button" class="btn ghost icon sm" data-dec-down="${i}" ${i === df.inputs.length - 1 ? 'disabled' : ''} title="下移">↓</button>
+        </div>
+        <button type="button" class="btn ghost icon sm danger" data-dec-del="${i}" title="移除">×</button>
+      </div>`).join('');
+
+    root.innerHTML = `
+      <section class="tool-sec">
+        <div class="tool-head">
+          <h3>无损 Latent 拼接与解码 <span>tela decode · v0.6.0+</span></h3>
+          <button type="button" class="btn ghost sm" id="btnDecRefresh">刷新隐空间文件</button>
+        </div>
+        ${caps.decode === false ? '<div class="issue warn"><span>当前 tela 版本未探测到 tela decode，请先在「设置」中升级到 v0.6.0+</span></div>' : ''}
+        <div class="field">
+          <label>从输出目录添加 .safetensors 分段（${T.latents.length} 个可用）</label>
+          <div class="row-2">
+            <select id="decPickLatent">
+              <option value="">选择已有 .safetensors 加入拼接顺序…</option>
+              ${T.latents.map((f) => `<option value="${esc(f.path)}">${esc(f.name)} (${B.fmtBytes(f.size)})</option>`).join('')}
+            </select>
+            <button type="button" class="btn sm" id="btnDecAddEmpty">+ 手动输入路径</button>
+          </div>
+          <div class="tool-list" style="margin-top:4px">${segRows || '<div class="tool-empty">请添加 1~64 个由 --decode=off 或 --stop-after-step 导出的 .safetensors 分段</div>'}</div>
+        </div>
+
+        <div class="row-3-eq">
+          <div class="field">
+            <label for="dec_out">输出文件 (-o) <span class="req">*</span></label>
+            <input type="text" id="dec_out" data-dec="output" value="${esc(df.output)}" placeholder="stitched.mp4 / out.png / merged.safetensors">
+          </div>
+          <div class="field">
+            <label for="dec_ov">全局重叠帧 (--overlap)</label>
+            <input type="text" id="dec_ov" data-dec="overlap" value="${esc(df.overlap)}" placeholder="auto 或 5/22/39">
+          </div>
+          <div class="field">
+            <label for="dec_vaedec">视频 VAE 精度</label>
+            <select id="dec_vaedec" data-dec="vaeDecQuant">
+              <option value="">默认</option>
+              ${vaeDecOpts.map((v) => `<option value="${esc(v)}" ${df.vaeDecQuant === v ? 'selected' : ''}>${esc(v)}</option>`).join('')}
+            </select>
+          </div>
+        </div>
+
+        <div class="row-3-eq">
+          <div class="field">
+            <label for="dec_codec">视频编码器</label>
+            <select id="dec_codec" data-dec="videoCodec">
+              <option value="libx264" ${df.videoCodec === 'libx264' ? 'selected' : ''}>libx264</option>
+              <option value="h264_nvenc" ${df.videoCodec === 'h264_nvenc' ? 'selected' : ''}>h264_nvenc</option>
+              <option value="auto" ${df.videoCodec === 'auto' ? 'selected' : ''}>auto</option>
+            </select>
+          </div>
+          <div class="field">
+            <label for="dec_crf">CRF (0~51)</label>
+            <input type="number" id="dec_crf" min="0" max="51" data-dec="crf" value="${esc(df.crf)}">
+          </div>
+          <div class="field">
+            <label for="dec_pixfmt">像素格式</label>
+            <select id="dec_pixfmt" data-dec="pixFmt">
+              <option value="yuv420p" ${df.pixFmt === 'yuv420p' ? 'selected' : ''}>yuv420p</option>
+              <option value="yuv444p" ${df.pixFmt === 'yuv444p' ? 'selected' : ''}>yuv444p</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="issues" id="decIssues">${T.decodeIssues.map((i) => `<div class="issue ${i.k}"><span>${esc(i.m)}</span></div>`).join('')}</div>
+        <pre class="cmd" id="decCmdPreview">${esc(T.decodeCmd)}</pre>
+        <div class="tool-acts">
+          <button type="button" class="btn primary" id="btnDecSubmit">开始拼接解码</button>
+        </div>
+      </section>`;
+
+    bindDecodeEvents(root);
+    scheduleDecodePreview();
+  }
+
+  function bindDecodeEvents(root) {
+    const B = getBridge();
+    root.oninput = root.onchange = (e) => {
+      const t = e.target;
+      if (t.id === 'decPickLatent' && t.value) {
+        T.decodeForm.inputs.push({ path: t.value, overlap: '' });
+        renderDecodePanel();
+        return;
+      }
+      if (t.dataset.dec) {
+        T.decodeForm[t.dataset.dec] = t.value;
+        scheduleDecodePreview();
+      } else if (t.dataset.decPath != null) {
+        T.decodeForm.inputs[t.dataset.decPath].path = t.value.trim();
+        scheduleDecodePreview();
+      } else if (t.dataset.decOv != null) {
+        T.decodeForm.inputs[t.dataset.decOv].overlap = t.value.trim();
+        scheduleDecodePreview();
+      }
+    };
+
+    root.onclick = async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.id === 'btnDecRefresh') return refreshLatents();
+      if (b.id === 'btnDecAddEmpty') {
+        T.decodeForm.inputs.push({ path: '', overlap: '' });
+        return renderDecodePanel();
+      }
+      if (b.dataset.decDel != null) {
+        T.decodeForm.inputs.splice(Number(b.dataset.decDel), 1);
+        return renderDecodePanel();
+      }
+      if (b.dataset.decUp != null) {
+        const i = Number(b.dataset.decUp);
+        if (i > 0) {
+          [T.decodeForm.inputs[i - 1], T.decodeForm.inputs[i]] = [T.decodeForm.inputs[i], T.decodeForm.inputs[i - 1]];
+          if (i === 1) T.decodeForm.inputs[0].overlap = '';
+          return renderDecodePanel();
+        }
+      }
+      if (b.dataset.decDown != null) {
+        const i = Number(b.dataset.decDown);
+        if (i < T.decodeForm.inputs.length - 1) {
+          [T.decodeForm.inputs[i], T.decodeForm.inputs[i + 1]] = [T.decodeForm.inputs[i + 1], T.decodeForm.inputs[i]];
+          if (i === 0) T.decodeForm.inputs[0].overlap = '';
+          return renderDecodePanel();
+        }
+      }
+      if (b.id === 'btnDecSubmit') {
+        b.disabled = true;
+        try {
+          const r = await B.api('/api/decode', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ form: T.decodeForm }),
+          });
+          B.S.jobs.set(r.job.id, r.job);
+          B.S.monitorJobId = r.job.id;
+          B.attachStream(r.job.id);
+          B.renderJobs();
+          B.renderMonitor();
+          B.switchTab('monitor');
+          B.toast('无损解码任务已入队', 'ok');
+        } catch (err) {
+          B.toast('提交失败：' + err.message, 'err');
+        } finally {
+          b.disabled = false;
+        }
+      }
+    };
+  }
+
+  // ─────────────────────────────────────────────────────────
+  // 5. 官方模型配方拉取 (tela pull, v0.5.26+)
+  // ─────────────────────────────────────────────────────────
+  async function refreshPullRecipes() {
+    const B = getBridge();
+    try {
+      const r = await B.api('/api/pull/recipes');
+      T.pullAvailable = !!r.available;
+      T.pullWriteDir = r.writeDir || '';
+      T.pullRecipes = Array.isArray(r.recipes) ? r.recipes : [];
+      if (T.pullRecipes.length && !T.pullRecipes.some((x) => x.name === T.pullForm.recipe)) {
+        T.pullForm.recipe = T.pullRecipes[0].name;
+      }
+      renderPullPanel();
+    } catch (_) { /* 保持已有列表 */ }
+  }
+
+  let pullPrevTimer = null;
+  function schedulePullPreview() {
+    clearTimeout(pullPrevTimer);
+    pullPrevTimer = setTimeout(updatePullPreview, 120);
+  }
+
+  async function updatePullPreview() {
+    const B = getBridge();
+    try {
+      const r = await B.api('/api/pull/preview', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ form: T.pullForm }),
+      });
+      T.pullCmd = r.cmd;
+      T.pullIssues = [...(r.errors || []).map((x) => ({ k: 'err', m: x.msg })), ...(r.warnings || []).map((x) => ({ k: 'warn', m: x.msg }))];
+      const cmdEl = B.$('#pullCmdPreview');
+      if (cmdEl) cmdEl.textContent = T.pullCmd;
+      const issEl = B.$('#pullIssues');
+      if (issEl) issEl.innerHTML = T.pullIssues.map((i) => `<div class="issue ${i.k}"><span>${B.esc(i.m)}</span></div>`).join('');
+    } catch (_) {}
+  }
+
+  function renderPullPanel() {
+    const B = getBridge();
+    const root = B.$('#pullPanel');
+    if (!root) return;
+    const esc = B.esc;
+    const pf = T.pullForm;
+    const curRecipe = T.pullRecipes.find((x) => x.name === pf.recipe) || null;
+    const compRows = curRecipe && Array.isArray(curRecipe.components)
+      ? curRecipe.components.map((c) => {
+          const curVal = (pf.quants && pf.quants[c.name]) || '';
+          const autoDesc = c.auto ? Object.entries(c.auto).map(([k, v]) => `${k}:${v}`).join(', ') : '';
+          return `
+            <div class="tool-item">
+              <div class="tool-item-main">
+                <div class="tool-item-title">${esc(c.name)} <span class="tool-item-sub">默认 ${esc(c.default)}${autoDesc ? ` · auto(${esc(autoDesc)})` : ''}</span></div>
+                <div class="tool-item-sub">${c.variants.map((v) => `${esc(v.format)} (${B.fmtBytes(v.bytes)})`).join(' · ')}</div>
+              </div>
+              <select data-pull-quant="${esc(c.name)}" style="min-width:120px">
+                <option value="">跟随配方 / --gpu</option>
+                ${c.variants.map((v) => `<option value="${esc(v.format)}" ${curVal === v.format ? 'selected' : ''}>${esc(v.format)} (${B.fmtBytes(v.bytes)})</option>`).join('')}
+              </select>
+            </div>`;
+        }).join('')
+      : '<div class="tool-empty">未在 presets/recipes.json 扫到配方详情（升级到 v0.5.26+ 后自动出现，也可直接输入配方名如 ref2va）</div>';
+
+    root.innerHTML = `
+      <section class="tool-sec">
+        <div class="tool-head">
+          <h3>官方模型配方拉取与校验 <span>tela pull · SHA-256 验证</span></h3>
+          <button type="button" class="btn ghost sm" id="btnPullRefresh">刷新配方</button>
+        </div>
+        ${!T.pullAvailable ? '<div class="issue warn"><span>当前 tela 版本未探测到 tela pull，请先在「设置」中升级到 v0.5.26+</span></div>' : ''}
+        <div class="tool-item-sub" style="margin-bottom:8px">目标写入目录：<code>${esc(T.pullWriteDir || '$TELA_MODELS')}</code>（下载完成后自动 SHA-256 校验并原子落盘）</div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="pull_recipe">配方名称 <span class="req">*</span></label>
+            ${T.pullRecipes.length
+              ? `<select id="pull_recipe" data-pull="recipe">${T.pullRecipes.map((r) => `<option value="${esc(r.name)}" ${pf.recipe === r.name ? 'selected' : ''}>${esc(r.name)}${r.description ? ' · ' + esc(r.description) : ''}</option>`).join('')}</select>`
+              : `<input type="text" id="pull_recipe" data-pull="recipe" value="${esc(pf.recipe)}" placeholder="例如 ref2va">`}
+          </div>
+          <div class="field">
+            <label for="pull_gpu">显卡架构适配 (--gpu)</label>
+            <select id="pull_gpu" data-pull="gpu">
+              <option value="auto" ${pf.gpu === 'auto' ? 'selected' : ''}>auto · 按本机显卡自动挑选最优量化</option>
+              <option value="off" ${pf.gpu === 'off' ? 'selected' : ''}>off · 使用配方默认格式</option>
+              <option value="sm_86" ${pf.gpu === 'sm_86' ? 'selected' : ''}>sm_86 (Ampere / RTX 30)</option>
+              <option value="sm_89" ${pf.gpu === 'sm_89' ? 'selected' : ''}>sm_89 (Ada / RTX 40)</option>
+              <option value="sm_120" ${pf.gpu === 'sm_120' ? 'selected' : ''}>sm_120 (Blackwell / RTX 50)</option>
+            </select>
+          </div>
+        </div>
+
+        <div class="field">
+          <label>组件与量化覆写 (--quant)</label>
+          <div class="tool-list">${compRows}</div>
+        </div>
+
+        <div class="row-2">
+          <div class="field">
+            <label for="pull_ep">HuggingFace 镜像 (HF_ENDPOINT，可选)</label>
+            <input type="text" id="pull_ep" data-pull="hfEndpoint" value="${esc(pf.hfEndpoint)}" placeholder="留空直连，国内可填 https://hf-mirror.com">
+          </div>
+          <div class="field">
+            <label for="pull_tok">HF_TOKEN（可选，仅受限仓库需要，不落盘）</label>
+            <input type="password" id="pull_tok" data-pull="hfToken" value="${esc(pf.hfToken)}" placeholder="hf_...">
+          </div>
+        </div>
+
+        <div class="field">
+          <label class="inline-check"><input type="checkbox" id="pull_offline" ${pf.offline ? 'checked' : ''}> 仅离线校验本地已下载文件的 SHA-256 (--offline)</label>
+        </div>
+
+        <div class="issues" id="pullIssues">${T.pullIssues.map((i) => `<div class="issue ${i.k}"><span>${esc(i.m)}</span></div>`).join('')}</div>
+        <pre class="cmd" id="pullCmdPreview">${esc(T.pullCmd)}</pre>
+        <div class="tool-acts">
+          <button type="button" class="btn ghost sm" id="btnPullHfMirror">填入 hf-mirror.com</button>
+          <button type="button" class="btn primary" id="btnPullSubmit">${pf.offline ? '开始离线校验' : '开始拉取配方模型'}</button>
+        </div>
+      </section>`;
+
+    bindPullEvents(root);
+    schedulePullPreview();
+  }
+
+  function bindPullEvents(root) {
+    const B = getBridge();
+    root.oninput = root.onchange = (e) => {
+      const t = e.target;
+      if (t.id === 'pull_offline') {
+        T.pullForm.offline = t.checked;
+        renderPullPanel();
+        return;
+      }
+      if (t.dataset.pull) {
+        const k = t.dataset.pull;
+        T.pullForm[k] = t.value;
+        if (k === 'recipe') {
+          T.pullForm.quants = {};
+          renderPullPanel();
+          return;
+        }
+        schedulePullPreview();
+      } else if (t.dataset.pullQuant) {
+        T.pullForm.quants = { ...(T.pullForm.quants || {}), [t.dataset.pullQuant]: t.value };
+        schedulePullPreview();
+      }
+    };
+
+    root.onclick = async (e) => {
+      const b = e.target.closest('button');
+      if (!b) return;
+      if (b.id === 'btnPullRefresh') return refreshPullRecipes();
+      if (b.id === 'btnPullHfMirror') {
+        T.pullForm.hfEndpoint = 'https://hf-mirror.com';
+        const ep = B.$('#pull_ep');
+        if (ep) ep.value = T.pullForm.hfEndpoint;
+        return;
+      }
+      if (b.id === 'btnPullSubmit') {
+        b.disabled = true;
+        try {
+          const r = await B.api('/api/pull', {
+            method: 'POST',
+            headers: { 'Content-Type': 'application/json' },
+            body: JSON.stringify({ form: T.pullForm }),
+          });
+          B.S.jobs.set(r.job.id, r.job);
+          B.S.monitorJobId = r.job.id;
+          B.attachStream(r.job.id);
+          B.renderJobs();
+          B.renderMonitor();
+          B.switchTab('monitor');
+          B.toast(T.pullForm.offline ? '离线校验任务已入队' : '模型配方拉取任务已入队', 'ok');
+        } catch (err) {
+          B.toast('提交失败：' + err.message, 'err');
+        } finally {
+          b.disabled = false;
+        }
+      }
+    };
+  }
+
   window.TelaTools = {
     refreshRefmods,
+    refreshLatents,
+    refreshPullRecipes,
     onTab(name) {
       if (name === 'refmod') refreshRefmods();
       else if (name === 'quantize') renderQuantizePanel();
+      else if (name === 'decode') refreshLatents();
+      else if (name === 'pull') refreshPullRecipes();
     },
     onStatus() {
       const curTab = document.querySelector('.vtab.active')?.dataset?.tab;
       if (curTab === 'quantize') renderQuantizePanel();
       if (curTab === 'refmod') refreshRefmods();
+      if (curTab === 'decode') refreshLatents();
+      if (curTab === 'pull') refreshPullRecipes();
     },
     onAssetChanged(kind) {
       if (kind === 'refmod') refreshRefmods();
+      if (kind === 'pull') refreshPullRecipes();
     },
   };
 
@@ -780,7 +1203,10 @@
       renderRefmodPanel();
       renderShotsPanel();
       renderQuantizePanel();
+      renderDecodePanel();
+      renderPullPanel();
       refreshRefmods();
+      refreshLatents();
     }, 200);
   });
 })();

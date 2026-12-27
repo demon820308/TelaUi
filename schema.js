@@ -28,7 +28,7 @@ const SAMPLERS = [
 
 const QUANT_PARTS = {
   dit: ['bf16', 'int8', 'w4a4', 'w4a8', 'nvfp4', 'nvfp4a8'],
-  text: ['auto', 'int8', 'int4', 'w4a8', 'w4a16', 'nvfp4', 'nvfp4a8'],
+  text: ['auto', 'int8', 'int4', 'w4a8', 'w4a16', 'nvfp4', 'nvfp4a8', 'bf16'],
   'vae-video-dec': ['int8', 'int8:bf16', 'int4', 'fp16'],
   'vae-video-enc': ['int8', 'fp16'],
   attn: ['fp4', 'fp8', 'int8'],
@@ -63,6 +63,7 @@ const GROUPS = [
   { id: 'model', label: '模型与权重', open: true },
   { id: 'refs', label: '参考素材', open: true },
   { id: 'sampling', label: '采样与调度', open: false },
+  { id: 'secondpass', label: '二次采样', open: false },
   { id: 'perf', label: '性能与显存', open: true },
   { id: 'lora', label: 'LoRA', open: false },
   { id: 'upscale', label: '超分', open: false },
@@ -123,9 +124,9 @@ const PARAMS = {
     help: 'forced 或指定音频文件支持 :start-end 时间窗；多条音频参考会自动切到 generate',
   },
   audioPath: {
-    flag: '', type: 'text', group: 'basic',
-    label: '音频文件路径',
-    placeholder: 'K:/tela/uploads/voice.wav',
+    flag: '', type: 'file', accept: 'audio', group: 'basic',
+    label: '音频文件',
+    placeholder: '或输入/粘贴本地 .wav / .mp3 / .flac / .ogg 路径',
     help: '传入本地 .wav / .mp3 / .flac / .ogg 音轨路径',
     showIf: { key: 'audio', is: 'custom' },
   },
@@ -259,14 +260,32 @@ const PARAMS = {
     help: '本机 RTX 3080 为 10GB：建议 8gb 起步，报错再降到 6gb；不要设 12gb（实测峰值 11.41GiB 会溢出）',
   },
   ramBudget: {
-    flag: '--ram-budget', type: 'text', group: 'perf',
-    label: '内存预算', help: '如 8gb、auto。留空不限制',
+    flag: '--ram-budget', type: 'select', group: 'perf', default: '',
+    label: '内存预算',
+    options: [
+      { value: '', label: 'auto · 自动（默认）' },
+      { value: '12gb', label: '12gb · 低内存/积极溢写' },
+      { value: '16gb', label: '16gb' },
+      { value: '20gb', label: '20gb' },
+      { value: '24gb', label: '24gb · 32G 内存推荐' },
+      { value: '28gb', label: '28gb · 32G 激进（少保留）' },
+      { value: '32gb', label: '32gb' },
+      { value: '48gb', label: '48gb · 64G 内存推荐' },
+      { value: '64gb', label: '64gb' },
+    ],
+    help: '主机 RAM 预算；默认 auto 会为系统保留约 12.5% 内存。32G 内存建议 24gb 或配合溢出暂存目录',
   },
   gpuLimit: {
-    flag: '--gpu-limit', type: 'text', group: 'perf',
+    flag: '--gpu-limit', type: 'select', group: 'perf', default: '',
     label: 'GPU 占空比限制',
+    options: [
+      { value: '', label: 'auto · 不限制（默认）' },
+      { value: '100', label: '100% · 全速' },
+      { value: '80', label: '80% · 降温降噪' },
+      { value: '60', label: '60% · 静音省电' },
+      { value: 'off', label: 'off · 关闭限制' },
+    ],
     help: '10~100（百分比）、off 或 auto。用于降低噪音或温度',
-    suggestions: ['100', '80', '60', 'off'],
   },
   spark: {
     flag: '--spark', type: 'toggle', group: 'perf', default: true,
@@ -350,7 +369,7 @@ const PARAMS = {
     label: 'QKV 分块', help: 'auto / off / 64 的倍数',
   },
   preloadCodecs: {
-    flag: '--preload-codecs', type: 'select', group: 'perf',
+    flag: '--preload-codecs', type: 'select', group: 'perf', default: 'off', emitDefault: true,
     label: '预加载编解码器 (--preload-codecs)',
     options: [
       { value: '', label: '默认' },
@@ -359,13 +378,13 @@ const PARAMS = {
     ],
   },
   spillDir: {
-    flag: '--spill-dir', type: 'text', group: 'perf',
+    flag: '--spill-dir', type: 'dir', group: 'perf',
     label: '溢出暂存目录 (--spill-dir)',
     placeholder: '例如 K:/tela/spill',
     help: '主机内存不足时将张量/阶段缓存暂存到指定 NVMe 目录',
   },
   captureHessians: {
-    flag: '--capture-hessians', type: 'text', group: 'perf',
+    flag: '--capture-hessians', type: 'dir', group: 'perf',
     label: '采集 Hessian (--capture-hessians)',
     placeholder: '输出 Hessian 目录',
     help: '采集 DiT 层 Hessian 统计到目录，供 tela quantize --hessians 使用（仅单卡）',
@@ -400,24 +419,38 @@ const PARAMS = {
     flag: '--extend', type: 'extends', group: 'refs', repeat: true,
     requiresCapability: 'extend',
     label: '视频/音频续写 (--extend)',
-    help: '0.5.21 新增；格式 <path>[:<frames>][:at=<idx>][:no-audio][:soft]',
+    help: '支持视频或无损 .safetensors 隐空间续写；格式 <path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft]',
   },
 
-  // ── 超分 ──────────────────────────────────────────
+  // ── 二次采样（SelfLift / RefVSR / 停步导出）────────
   latentUpscaler: {
-    flag: '--latent-upscaler', type: 'text', group: 'upscale',
+    flag: '--latent-upscaler', type: 'latentupscalerselect', group: 'secondpass',
     requiresCapability: 'latentUpscaler',
-    label: 'Latent 超分 / TaoMate-RefVSR (--latent-upscaler)',
-    placeholder: '如 minimax_h3_latent_upscaler_3d_conv_v1_bf16.safetensors',
-    help: '从 latent_upscale_models/ 按文件名或路径解析；支持 SelfLift 3D-Conv 与 TaoMate-RefVSR 2K',
+    label: 'Latent 放大权重 (--latent-upscaler)',
+    placeholder: '如 minimax_h3_latent_upscaler_3d_conv_v2_fp16.safetensors',
+    help: '从 latent_upscale_models/ 自动扫描；含 spatial_residual 的 TaoMate-RefVSR 权重会自动识别',
   },
   latentUpscalerSpec: {
-    flag: '', type: 'text', group: 'upscale',
+    flag: '', type: 'text', group: 'secondpass',
     requiresCapability: 'latentUpscaler',
-    label: 'Latent 超分修饰符',
-    placeholder: '如 :6+2:size=1920x1088 或 :denoise=0.5:steps=2',
-    help: '可选：附加到 --latent-upscaler 后；:<S1>+<S2> 为 SelfLift split（不可与 --window-frames 同用）',
+    label: 'Latent 放大修饰符',
+    placeholder: '如 :4+2:size=1920x1088 或 :denoise=0.5:steps=2',
+    help: ':<S1>+<S2>[:split=<sigma>] 为分段二采，:denoise=<d>[:steps=<n>] 为重绘二采，none:denoise=<d> 为同尺寸原地重绘；支持 :sampler=<name> 与 :spark-warmup=<0..1>',
     showIf: { key: 'latentUpscaler', notEmpty: true },
+  },
+  stopAfterStep: {
+    flag: '--stop-after-step', type: 'number', group: 'secondpass', min: 1, max: 100, step: 1,
+    requiresCapability: 'stopAfterStep',
+    label: '停步导出 Latent (--stop-after-step)',
+    placeholder: '如 4',
+    help: '在第 k 步暂停并输出 latent.safetensors，确认后再用 --canvas + --resume-step 续跑',
+  },
+  stopPreview: {
+    flag: '--stop-preview', type: 'toggle', group: 'secondpass',
+    requiresCapability: 'stopAfterStep',
+    label: '同时导出停步预览视频 (--stop-preview)',
+    help: '自动生成同名 _preview.mp4，便于在主舞台确认构图后再送入二采',
+    showIf: { key: 'stopAfterStep', notEmpty: true },
   },
   upscaler: {
     flag: '--upscaler', type: 'select', group: 'upscale', default: 'off',
@@ -447,11 +480,13 @@ const PARAMS = {
     showIf: { key: 'upscaler', notIn: ['off', ''] },
   },
   upscalerQuant: {
-    flag: ':quant', type: 'select', group: 'upscale', default: 'int8',
+    flag: ':quant', type: 'select', group: 'upscale', default: 'auto',
     label: '放大器量化',
     options: [
-      { value: 'int8', label: 'int8 · 默认' },
+      { value: 'auto', label: 'auto · 默认 (INT8-ConvRot)' },
+      { value: 'int8', label: 'int8' },
       { value: 'bf16', label: 'bf16 · 更高保真' },
+      { value: 'fp16', label: 'fp16' },
     ],
     showIf: { key: 'upscaler', notIn: ['off', ''] },
   },
@@ -505,7 +540,15 @@ const PARAMS = {
   // ── 局部重绘 ───────────────────────────────────────
   canvas: {
     flag: '--canvas', type: 'file', group: 'inpaint', accept: 'image,video',
-    label: '画布', help: '局部重绘的底图或底视频；denoise < 1.0 时必须提供',
+    label: '画布', help: '局部重绘的底图/底视频、--resume-step 续跑的 .safetensors，或 RefVSR 直超底视频；denoise < 1.0 时必须提供',
+  },
+  resumeStep: {
+    flag: '--resume-step', type: 'number', group: 'inpaint', min: 1, max: 100, step: 1,
+    requiresCapability: 'resumeStep',
+    label: '停步续跑步数 (--resume-step)',
+    placeholder: '与导出时的 k 一致',
+    help: '配合 --stop-after-step 导出的 .safetensors 画布无损续跑（不可设 --denoise < 1）',
+    showIf: { key: 'canvas', notEmpty: true },
   },
   mask: {
     flag: '--mask', type: 'file', group: 'inpaint', accept: 'image,video',
@@ -584,6 +627,14 @@ const PARAMS = {
       { value: 'global', label: 'global' },
     ],
     showIf: { key: 'windowFrames', notEmpty: true },
+  },
+  prefixNoiseAug: {
+    flag: '--prefix-noise-aug', type: 'number', group: 'window', min: 0, max: 0.5, step: 0.01,
+    requiresCapability: 'prefixNoiseAug',
+    label: '前缀噪声增强 (--prefix-noise-aug)',
+    placeholder: '0.05 ~ 0.10',
+    suggestions: [0, 0.05, 0.08, 0.1],
+    help: 'v0.6.0+；为 --extend 与 --window-blend pin/warmup 的固定前缀帧注入非对称噪声，减轻接缝僵硬（不可与 --dub/--canvas/--mask/--facefix 同用）',
   },
 
   // ── 参考优化 ───────────────────────────────────────
@@ -882,7 +933,7 @@ const SCENARIOS = [
       sampler: 'lcm', cfg: 1.0, shift: '12/3', spark: true, vramBudget: 'auto',
       loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
     },
-    hint: '每个镜头单独写提示词与时长；勾选「承接上镜」可把上一镜头的尾帧接到下一镜头（仅支持 CLI 进程模式）',
+    hint: '每个镜头单独写提示词与时长；勾选「承接上镜」可把上一镜头的尾帧接到下一镜头（v0.5.26+ 常驻模式也支持多镜头）',
   },
 ];
 

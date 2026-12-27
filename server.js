@@ -25,6 +25,10 @@ const {
   validateRefmod,
   buildQuantizeArgs,
   validateQuantize,
+  buildDecodeArgs,
+  validateDecode,
+  buildPullArgs,
+  validatePull,
   prettyArgs,
 } = require('./cmdbuilder');
 
@@ -46,6 +50,10 @@ const MIME = {
   '.mp3': 'audio/mpeg',
   '.wav': 'audio/wav',
   '.m4a': 'audio/mp4',
+  '.flac': 'audio/flac',
+  '.ogg': 'audio/ogg',
+  '.aac': 'audio/aac',
+  '.opus': 'audio/opus',
   '.mjs': 'text/javascript; charset=utf-8',
   '.woff2': 'font/woff2',
   '.woff': 'font/woff',
@@ -217,431 +225,17 @@ function serveFile(req, res, filePath, { download = false } = {}) {
 // ── 状态缓存与本地资产扫描 ──────────────────────────
 let statusCache = { at: 0, data: null };
 let capCache = null;
-let releaseCache = { at: 0, data: null };
-const RELEASE_TTL = 10 * 60 * 1000;
-
-const ALLOWED_DOWNLOAD_HOSTS = new Set([
-  'github.com',
-  'api.github.com',
-  'objects.githubusercontent.com',
-  'release-assets.githubusercontent.com',
-  'raw.githubusercontent.com',
-]);
-
-let installTask = {
-  state: 'idle', // idle | downloading | extracting | done | error
-  progress: 0,
-  downloadedBytes: 0,
-  totalBytes: 0,
-  message: '',
-  targetDir: '',
-  error: null,
-};
-
-function assertAllowedDownloadUrl(rawUrl) {
-  const u = new URL(rawUrl);
-  if (u.protocol !== 'https:' || !ALLOWED_DOWNLOAD_HOSTS.has(u.hostname)) {
-    throw new Error(`不允许的下载域名: ${u.hostname}`);
-  }
-  return u;
-}
-
-async function fetchAllowlisted(rawUrl, maxRedirects = 6, timeoutMs = 0) {
-  let cur = rawUrl;
-  for (let i = 0; i <= maxRedirects; i++) {
-    assertAllowedDownloadUrl(cur);
-    const opts = {
-      redirect: 'manual',
-      headers: { 'User-Agent': 'TelaUi-Setup/1.0' },
-    };
-    if (timeoutMs > 0 && typeof AbortSignal !== 'undefined' && AbortSignal.timeout) {
-      opts.signal = AbortSignal.timeout(timeoutMs);
-    }
-    const resp = await fetch(cur, opts);
-    if (resp.status >= 300 && resp.status < 400 && resp.headers.get('location')) {
-      cur = new URL(resp.headers.get('location'), cur).toString();
-      continue;
-    }
-    return resp;
-  }
-  throw new Error('下载重定向次数过多');
-}
-
-const GITHUB_MIRRORS = new Set([
-  '',
-  'https://ghfast.top',
-  'https://gh-proxy.com',
-  'https://ghproxy.net',
-]);
-
-function normalizeMirror(raw) {
-  if (raw === undefined || raw === null) return undefined;
-  const v = String(raw).trim().replace(/\/+$/, '');
-  return GITHUB_MIRRORS.has(v) ? v : null;
-}
-
-function withGithubMirror(rawUrl, mirrorOverride) {
-  const mirror = mirrorOverride !== undefined
-    ? mirrorOverride
-    : String(process.env.TELA_GITHUB_MIRROR || '').trim().replace(/\/+$/, '');
-  return mirror && rawUrl.startsWith('https://github.com/') ? `${mirror}/${rawUrl}` : rawUrl;
-}
-
-function downloadViaCurl(url, destPath, timeoutSec = 20, onProgress) {
-  return new Promise((resolve, reject) => {
-    const p = spawn('curl.exe', [
-      '-L', '--fail', '--progress-bar', '--connect-timeout', String(timeoutSec),
-      '-A', 'TelaUi-Setup/1.0', '-o', destPath, url,
-    ], { windowsHide: true });
-    let errTail = '';
-    const poll = onProgress ? setInterval(() => {
-      try {
-        const size = fs.statSync(destPath).size;
-        onProgress(null, size);
-      } catch (_) {}
-    }, 500) : null;
-    const stopPoll = () => { if (poll) clearInterval(poll); };
-    p.stderr.on('data', (c) => {
-      const text = String(c);
-      if (onProgress) {
-        const matches = text.match(/(\d+(?:\.\d+)?)%/g);
-        if (matches && matches.length) {
-          const pct = parseFloat(matches[matches.length - 1]);
-          if (Number.isFinite(pct)) onProgress(pct, null);
-        }
-      }
-      errTail = (errTail + text).slice(-600);
-    });
-    p.on('error', (e) => { stopPoll(); reject(e); });
-    p.on('close', (code) => {
-      stopPoll();
-      if (code === 0) return resolve();
-      const cleanErr = errTail.replace(/[#=\s\r]+/g, ' ').trim();
-      reject(new Error(cleanErr || `curl 退出码 ${code}`));
-    });
-  });
-}
-
-function parseVersionNums(v) {
-  const m = String(v || '').match(/(\d+)\.(\d+)(?:\.(\d+))?/);
-  if (!m) return null;
-  return [Number(m[1]), Number(m[2]), Number(m[3] || 0)];
-}
-
-function compareSemver(a, b) {
-  const pa = parseVersionNums(a);
-  const pb = parseVersionNums(b);
-  if (!pa || !pb) return null;
-  for (let i = 0; i < 3; i++) {
-    if (pa[i] !== pb[i]) return pa[i] > pb[i] ? 1 : -1;
-  }
-  return 0;
-}
-
-async function fetchLatestRelease(force = false) {
-  if (!force && releaseCache.data && Date.now() - releaseCache.at < RELEASE_TTL) {
-    return releaseCache.data;
-  }
-  const apiUrl = 'https://api.github.com/repos/sfumato-ai/tela/releases/latest';
-  try {
-    let json;
-    try {
-      const resp = await fetchAllowlisted(apiUrl, 4, 4000);
-      if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
-      json = await resp.json();
-    } catch (fetchErr) {
-      const curlRes = await execQuick('curl.exe', [
-        '-sL', '--fail', '--connect-timeout', '4', '-A', 'TelaUi-Setup/1.0', apiUrl,
-      ], 5000);
-      if (!curlRes.ok || !curlRes.out) throw fetchErr;
-      json = JSON.parse(curlRes.out);
-    }
-    const tag = String(json.tag_name || '').trim();
-    const out = {
-      ok: !!tag,
-      latestVersion: tag,
-      releaseUrl: json.html_url || 'https://github.com/sfumato-ai/tela/releases/latest',
-      error: null,
-    };
-    releaseCache = { at: Date.now(), data: out };
-    return out;
-  } catch (e) {
-    // REST API 匿名限流时回退解析 Atom 源
-    try {
-      const atomUrl = 'https://github.com/sfumato-ai/tela/releases.atom';
-      const resp = await fetchAllowlisted(atomUrl, 4, 5000);
-      if (resp.ok) {
-        const xml = await resp.text();
-        const entry = (xml.match(/<entry>[\s\S]*?<\/entry>/i) || [''])[0];
-        const tag = ((entry.match(/<title>\s*([^<]+?)\s*<\/title>/i) || [])[1] || '').trim();
-        const link = ((entry.match(/href="(https:\/\/github\.com\/sfumato-ai\/tela\/releases\/tag\/[^"]+)"/i) || [])[1] || 'https://github.com/sfumato-ai/tela/releases/latest');
-        if (tag) {
-          const out = { ok: true, latestVersion: tag, releaseUrl: link, error: null };
-          releaseCache = { at: Date.now(), data: out };
-          return out;
-        }
-      }
-    } catch (_) {}
-    return { ok: false, latestVersion: '', releaseUrl: 'https://github.com/sfumato-ai/tela/releases/latest', error: e.message || '检查失败' };
-  }
-}
-
-function findFileRecursive(dir, filename) {
-  const entries = fs.readdirSync(dir, { withFileTypes: true });
-  for (const e of entries) {
-    const full = path.join(dir, e.name);
-    if (e.isFile() && e.name.toLowerCase() === filename.toLowerCase()) return full;
-    if (e.isDirectory()) {
-      const hit = findFileRecursive(full, filename);
-      if (hit) return hit;
-    }
-  }
-  return null;
-}
-
-function copyDirMerge(src, dest) {
-  fs.mkdirSync(dest, { recursive: true });
-  for (const e of fs.readdirSync(src, { withFileTypes: true })) {
-    const s = path.join(src, e.name);
-    const d = path.join(dest, e.name);
-    if (e.isDirectory()) copyDirMerge(s, d);
-    else if (e.isFile()) fs.copyFileSync(s, d);
-  }
-}
-
-const CUSTOM_PATCH_ZIP = 'tela-custom-patch-cu134.zip';
-const CUSTOM_PATCH_URL = `https://github.com/demon820308/TelaUi/releases/latest/download/${CUSTOM_PATCH_ZIP}`;
-
-function isCu134OfficialHome(officialHome) {
-  if (!officialHome) return false;
-  const binDir = path.join(officialHome, 'bin');
-  return fs.existsSync(path.join(binDir, 'cublasLt64_13.dll'))
-    && fs.existsSync(path.join(binDir, 'cudart64_13.dll'));
-}
-
-function linkOrCopyFile(src, dst) {
-  try {
-    if (fs.existsSync(dst)) fs.unlinkSync(dst);
-    fs.linkSync(src, dst);
-  } catch (_) {
-    fs.copyFileSync(src, dst);
-  }
-}
-
-async function downloadArchiveTo(downloadUrl, zipName, zipPath, mirrorOverride) {
-  const targetUrl = withGithubMirror(downloadUrl, mirrorOverride);
-  const viaMirror = targetUrl !== downloadUrl ? new URL(targetUrl).host : '';
-  const srcLabel = viaMirror ? `通过 ${viaMirror} ` : '';
-  let downloadedByCurl = false;
-  installTask.progress = Math.max(installTask.progress || 0, 5);
-  installTask.message = `正在连接 ${viaMirror || 'GitHub Releases'} (${zipName})…`;
-  try {
-    const resp = !viaMirror
-      ? await fetchAllowlisted(targetUrl, 6, 15000)
-      : await fetch(targetUrl, { headers: { 'User-Agent': 'TelaUi-Setup/1.0' }, signal: AbortSignal.timeout(15000) });
-    if (!resp.ok || !resp.body) {
-      throw new Error(`下载失败: HTTP ${resp.status}`);
-    }
-    const total = Number(resp.headers.get('content-length') || 0);
-    installTask.totalBytes = total;
-    installTask.message = `正在${srcLabel}下载 ${zipName}…`;
-
-    const ws = fs.createWriteStream(zipPath);
-    const reader = resp.body.getReader();
-    let received = 0;
-    try {
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        received += value.byteLength;
-        ws.write(Buffer.from(value));
-        installTask.downloadedBytes = received;
-        if (total > 0) installTask.progress = Math.max(5, Math.min(85, Math.round(5 + (received / total) * 80)));
-      }
-    } finally {
-      await new Promise((res) => ws.end(res));
-    }
-  } catch (fetchErr) {
-    installTask.message = `${viaMirror ? `${viaMirror} 连接受阻` : '直连受阻'}，尝试系统代理${srcLabel}下载 ${zipName}…`;
-    installTask.progress = Math.max(installTask.progress || 0, 8);
-    try {
-      await downloadViaCurl(targetUrl, zipPath, 20, (pct, size) => {
-        if (size != null && size >= 0) installTask.downloadedBytes = size;
-        if (pct != null) {
-          installTask.progress = Math.max(8, Math.min(85, Math.round(8 + (pct / 100) * 77)));
-          installTask.message = `正在通过系统代理${srcLabel}下载 ${zipName}…`;
-        }
-      });
-      downloadedByCurl = true;
-    } catch (curlErr) {
-      throw new Error(`${fetchErr.message}；代理回退失败: ${curlErr.message}（可切换国内镜像线路、设置 HTTPS_PROXY 或手动下载）`);
-    }
-  }
-  if (downloadedByCurl) installTask.progress = 85;
-}
-
-async function extractZipTo(zipPath, extractDir) {
-  fs.mkdirSync(extractDir, { recursive: true });
-  await new Promise((resolve, reject) => {
-    const ps = spawn('powershell', [
-      '-NoProfile',
-      '-NonInteractive',
-      '-Command',
-      `Expand-Archive -LiteralPath '${zipPath.replace(/'/g, "''")}' -DestinationPath '${extractDir.replace(/'/g, "''")}' -Force`,
-    ], { windowsHide: true });
-    let err = '';
-    ps.stderr.on('data', (c) => { err += c; });
-    ps.on('error', reject);
-    ps.on('close', (code) => (code === 0 ? resolve() : reject(new Error(err.trim() || `解压退出码 ${code}`))));
-  });
-}
-
-async function runOneClickInstall(targetHome, cudaVariant, mirrorOverride) {
-  const variant = cudaVariant === 'cu128' ? 'cu128' : 'cu134';
-  const zipName = `tela-windows-x86_64-${variant}.zip`;
-  const downloadUrl = `https://github.com/sfumato-ai/tela/releases/latest/download/${zipName}`;
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tela-install-'));
-  const zipPath = path.join(tmpRoot, zipName);
-  const extractDir = path.join(tmpRoot, 'extracted');
-
-  installTask = {
-    state: 'downloading',
-    progress: 2,
-    downloadedBytes: 0,
-    totalBytes: 0,
-    message: `准备下载 (${zipName})…`,
-    targetDir: targetHome,
-    error: null,
-  };
-
-  try {
-    await downloadArchiveTo(downloadUrl, zipName, zipPath, mirrorOverride);
-
-    installTask.state = 'extracting';
-    installTask.progress = 88;
-    installTask.message = '正在解压 tela.exe…';
-
-    await extractZipTo(zipPath, extractDir);
-
-    const exeFound = findFileRecursive(extractDir, 'tela.exe');
-    if (!exeFound) throw new Error('压缩包中未找到 tela.exe');
-
-    const binDir = path.join(targetHome, 'bin');
-    fs.mkdirSync(binDir, { recursive: true });
-    installTask.progress = 92;
-    installTask.message = '正在停止旧的常驻服务…';
-    // Windows 下若常驻进程占用了旧 tela.exe，先停止再覆盖
-    if (jobs.resident && jobs.resident.proc) {
-      await jobs.stopResident();
-    }
-    installTask.progress = 95;
-    installTask.message = '正在复制程序与运行库…';
-    // v0.5.24+ Windows 包随 tela.exe 附带共享 DLL（如 codec_gazer），整目录合并复制
-    const exeDir = path.dirname(exeFound);
-    if (path.basename(exeDir).toLowerCase() === 'bin') {
-      copyDirMerge(exeDir, binDir);
-    } else {
-      fs.copyFileSync(exeFound, path.join(binDir, 'tela.exe'));
-    }
-    const presetsSrc = findFileRecursive(extractDir, 'default.txt');
-    if (presetsSrc && path.basename(path.dirname(presetsSrc)).toLowerCase() === 'presets') {
-      copyDirMerge(path.dirname(presetsSrc), path.join(targetHome, 'presets'));
-    }
-
-    installTask.progress = 98;
-    installTask.message = '正在更新配置…';
-    cfg.saveUserConfig({ telaHome: targetHome });
-    capCache = null;
-    statusCache = { at: 0, data: null };
-
-    installTask.state = 'done';
-    installTask.progress = 100;
-    installTask.message = `安装完成：${path.join(binDir, 'tela.exe')}`;
-  } catch (e) {
-    installTask.state = 'error';
-    installTask.error = e.message || String(e);
-    installTask.message = `安装失败：${installTask.error}`;
-  } finally {
-    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
-  }
-}
-
-async function runCustomPatchInstall(officialHome, customTargetDir, mirrorOverride) {
-  const tmpRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'tela-custom-patch-'));
-  const zipPath = path.join(tmpRoot, CUSTOM_PATCH_ZIP);
-  const extractDir = path.join(tmpRoot, 'extracted');
-
-  installTask = {
-    state: 'downloading',
-    progress: 2,
-    downloadedBytes: 0,
-    totalBytes: 0,
-    message: '正在检查官方 CUDA 13.4 环境…',
-    targetDir: customTargetDir,
-    error: null,
-  };
-
-  try {
-    if (!isCu134OfficialHome(officialHome)) {
-      throw new Error('当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
-    }
-    await downloadArchiveTo(CUSTOM_PATCH_URL, CUSTOM_PATCH_ZIP, zipPath, mirrorOverride);
-
-    installTask.state = 'extracting';
-    installTask.progress = 88;
-    installTask.message = '正在解压补丁包…';
-
-    await extractZipTo(zipPath, extractDir);
-
-    const exeFound = findFileRecursive(extractDir, 'tela.exe');
-    if (!exeFound) throw new Error('补丁包中未找到 tela.exe');
-
-    const officialBin = path.join(officialHome, 'bin');
-    const customBin = path.join(customTargetDir, 'bin');
-    fs.mkdirSync(customBin, { recursive: true });
-    installTask.progress = 92;
-    installTask.message = '正在停止旧的常驻服务…';
-    if (jobs.resident && jobs.resident.proc) {
-      await jobs.stopResident();
-    }
-
-    installTask.progress = 94;
-    installTask.message = '正在写入补丁文件 (tela.exe / tela.dll / tela_w4a4.dll)…';
-    const patchDir = path.dirname(exeFound);
-    const patchNames = new Set(fs.readdirSync(patchDir).map((n) => n.toLowerCase()));
-    copyDirMerge(patchDir, customBin);
-
-    installTask.progress = 96;
-    installTask.message = '正在关联 CUDA 13.4 与依赖 DLL（硬链接/复制）…';
-    // 复用官方 bin 中的 CUDA/ffmpeg DLL（硬链接优先，跨盘回退复制）
-    for (const name of fs.readdirSync(officialBin)) {
-      if (!name.toLowerCase().endsWith('.dll') || patchNames.has(name.toLowerCase())) continue;
-      linkOrCopyFile(path.join(officialBin, name), path.join(customBin, name));
-    }
-    installTask.progress = 98;
-    installTask.message = '正在同步资源目录并更新配置…';
-    for (const sub of ['assets', 'presets']) {
-      const src = path.join(officialHome, sub);
-      const dst = path.join(customTargetDir, sub);
-      if (fs.existsSync(src) && !fs.existsSync(dst)) copyDirMerge(src, dst);
-    }
-
-    const customTelaBin = path.join(customBin, 'tela.exe');
-    cfg.saveUserConfig({ customTelaBin, activeCore: 'custom' });
-    capCache = null;
-    statusCache = { at: 0, data: null };
-
-    installTask.state = 'done';
-    installTask.progress = 100;
-    installTask.message = `自定义核心安装完成：${customTelaBin}`;
-  } catch (e) {
-    installTask.state = 'error';
-    installTask.error = e.message || String(e);
-    installTask.message = `安装失败：${installTask.error}`;
-  } finally {
-    try { fs.rmSync(tmpRoot, { recursive: true, force: true }); } catch (_) {}
-  }
-}
+const {
+  createInstaller,
+  normalizeMirror,
+  compareSemver,
+} = require('./installer');
+const { BUILTIN_TEMPLATES } = require('./builtin-templates');
+const installer = createInstaller({
+  jobs,
+  execQuick: (...args) => execQuick(...args),
+  onConfigUpdated: () => { capCache = null; statusCache = { at: 0, data: null }; },
+});
 const STATUS_TTL = 4000;
 jobs.on('asset:changed', () => { statusCache.at = 0; });
 
@@ -754,6 +348,10 @@ function detectCapabilities(force) {
     extend: false, guidance: false, slg: false, dub: false,
     from: false, metadata: false, offline: false, refinerResidency: false,
     spectral: false, liteca: false, videoCodec: false, latentUpscaler: false, previewVae: false,
+    stopAfterStep: false, stopPreview: false, resumeStep: false,
+    latentUpscalerSampler: false, latentUpscalerSparkWarmup: false,
+    prefixNoiseAug: false, decode: false, pull: false, saveRequest: false,
+    serveStartFree: false, serveIdleUnload: false, serveShots: false,
   };
   if (!fs.existsSync(cfg.TELA_HOME) || !fs.existsSync(cfg.TELA_BIN)) {
     return Promise.resolve(emptyCaps);
@@ -767,6 +365,7 @@ function detectCapabilities(force) {
       resolve(emptyCaps);
     });
     p.on('close', () => {
+      const hasServeV0526 = /--start-free\b|--idle-unload-seconds\b/i.test(out);
       const caps = {
         controlnet: /(?:^|\s)--controlnet\b|(?:^|\s)--control\b/i.test(out),
         refmod: /(?:^|\s)tela\s+refmod\b|--refmod\b/i.test(out),
@@ -784,717 +383,25 @@ function detectCapabilities(force) {
         liteca: /\bliteca\b/i.test(out),
         videoCodec: /--video-codec\b/i.test(out),
         latentUpscaler: /--latent-upscaler\b/i.test(out),
+        latentUpscalerSampler: /--latent-upscaler[\s\S]{0,240}:sampler=/i.test(out),
+        latentUpscalerSparkWarmup: /--latent-upscaler[\s\S]{0,260}:spark-warmup=/i.test(out),
+        stopAfterStep: /--stop-after-step\b/i.test(out),
+        stopPreview: /--stop-preview\b/i.test(out),
+        resumeStep: /--resume-step\b/i.test(out),
         previewVae: /--preview\b[\s\S]{0,120}\b(?:vae|linear)\b/i.test(out),
+        prefixNoiseAug: /--prefix-noise-aug\b/i.test(out),
+        decode: /(?:^|\s)tela\s+decode\b/i.test(out),
+        pull: /(?:^|\s)tela\s+pull\b/i.test(out),
+        saveRequest: /--save-request\b/i.test(out),
+        serveStartFree: /--start-free\b/i.test(out),
+        serveIdleUnload: /--idle-unload-seconds\b/i.test(out),
+        serveShots: hasServeV0526,
       };
       if (out.trim()) capCache = caps;
       resolve(caps);
     });
   });
 }
-
-function pih3Template(id, name, scenario, steps, checkpoint, formExtra = {}) {
-  const file = `pi_h3_${steps}step_dwd_adapter_int8_convrot.safetensors`;
-  return {
-    id,
-    name,
-    scenario,
-    builtin: true,
-    snapshot: {
-      scenario,
-      engineMode: 'hud',
-      scheduleMode: `pih3_${steps}`,
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file, strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        dwdAdapter: file,
-        audio: 'generate',
-        sampler: 'piflow',
-        steps,
-        cfg: 1.0,
-        shift: '12/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-        ...formExtra,
-      },
-    },
-  };
-}
-
-const CK_FL2VA = 'minimax_h3_fl2va_pruned_int8_convrot.safetensors';
-const CK_REF2VA = 'minimax_h3_ref2va_pruned_int8_convrot.safetensors';
-
-const BUILTIN_TEMPLATES = [
-  {
-    id: 'builtin_t2v_draft',
-    name: '文生视频 · LightX2V 4 步',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'steps',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 4,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_t2v_8step',
-    name: '文生视频 · Turbo 8 步',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va8',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 8,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  pih3Template('builtin_t2v_pih3_4step', '文生视频 · pi-H3 4 步', 't2v', 4, CK_FL2VA),
-  pih3Template('builtin_t2v_pih3_2step', '文生视频 · pi-H3 2 步', 't2v', 2, CK_FL2VA),
-  pih3Template('builtin_i2v_pih3_4step', '参考生成 · pi-H3 4 步', 'i2v', 4, CK_REF2VA),
-  pih3Template('builtin_i2v_pih3_2step', '参考生成 · pi-H3 2 步', 'i2v', 2, CK_REF2VA),
-  {
-    id: 'builtin_i2v_pika6',
-    name: '参考生成 · Pika 6 步',
-    scenario: 'i2v',
-    builtin: true,
-    snapshot: {
-      scenario: 'i2v',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_multiref_fusion',
-    name: '多参考融合 · Pika 6 步',
-    scenario: 'multiref',
-    builtin: true,
-    snapshot: {
-      scenario: 'multiref',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        refTokens: 'full',
-        refVlmDrop: true,
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_multiref_spectral_speed',
-    name: '多参考融合 · Spectral Speed (v0.5.24+)',
-    scenario: 'multiref',
-    builtin: true,
-    snapshot: {
-      scenario: 'multiref',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        refTokens: 'full',
-        refVlmDrop: true,
-        vramBudget: '8gb',
-        spark: true,
-        spectral: 'speed',
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_swap_character',
-    name: '角色替换 · Pika 6 步原声',
-    scenario: 'swap',
-    builtin: true,
-    snapshot: {
-      scenario: 'swap',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'forced',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_int4_low_vram',
-    name: '文生视频 · INT4 模型 8 步',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va8',
-      accelMode: 'tela',
-      seedMode: 'random',
-      quant: {},
-      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'branch' }],
-      form: {
-        checkpoint: 'minimax-h3-fl2va-int4.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int4.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 8,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '6gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_keyframe_transition',
-    name: '首尾帧 · Turbo 8 步过渡',
-    scenario: 'keyframe',
-    builtin: true,
-    snapshot: {
-      scenario: 'keyframe',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va8',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: CK_FL2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 8,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  pih3Template('builtin_keyframe_pih3_4step', '首尾帧 · pi-H3 4 步', 'keyframe', 4, CK_FL2VA),
-  pih3Template('builtin_keyframe_pih3_2step', '首尾帧 · pi-H3 2 步', 'keyframe', 2, CK_FL2VA),
-  {
-    id: 'builtin_keyframe_lightx2v_4step',
-    name: '首尾帧 · LightX2V 4 步',
-    scenario: 'keyframe',
-    builtin: true,
-    snapshot: {
-      scenario: 'keyframe',
-      engineMode: 'hud',
-      scheduleMode: 'steps',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'minimax_h3_fl2v_lightx2v_turbo_4step_v0.1_comfy.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: CK_FL2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 4,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_keyframe_int4_low_vram',
-    name: '首尾帧 · INT4 模型 8 步',
-    scenario: 'keyframe',
-    builtin: true,
-    snapshot: {
-      scenario: 'keyframe',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va8',
-      accelMode: 'tela',
-      seedMode: 'random',
-      quant: {},
-      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'branch' }],
-      form: {
-        checkpoint: 'minimax-h3-fl2va-int4.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int4.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 8,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '6gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_keyframe_teacache_25',
-    name: '首尾帧 · 25 步 TeaCache',
-    scenario: 'keyframe',
-    builtin: true,
-    snapshot: {
-      scenario: 'keyframe',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va25',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: CK_FL2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '6/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: true,
-        stepCache: 'tea',
-        stepCacheThresh: 0.3,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_keyframe_baseline_25',
-    name: '首尾帧 · 25 步基线 (无加速)',
-    scenario: 'keyframe',
-    builtin: true,
-    snapshot: {
-      scenario: 'keyframe',
-      engineMode: 'hud',
-      scheduleMode: 'steps',
-      accelMode: 'normal',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: CK_FL2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '6/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: false,
-        stepCache: 'off',
-        cudaGraph: 'off',
-        swigluQuant: false,
-      },
-    },
-  },
-  pih3Template('builtin_multiref_pih3_4step', '多参考融合 · pi-H3 4 步', 'multiref', 4, CK_REF2VA, { refTokens: 'full', refVlmDrop: true }),
-  pih3Template('builtin_multiref_pih3_2step', '多参考融合 · pi-H3 2 步', 'multiref', 2, CK_REF2VA, { refTokens: 'full', refVlmDrop: true }),
-  pih3Template('builtin_swap_pih3_4step', '角色替换 · pi-H3 4 步原声', 'swap', 4, CK_REF2VA, { audio: 'forced' }),
-  pih3Template('builtin_swap_pih3_2step', '角色替换 · pi-H3 2 步原声', 'swap', 2, CK_REF2VA, { audio: 'forced' }),
-  {
-    id: 'builtin_i2v_teacache_25',
-    name: '参考生成 · 25 步 TeaCache',
-    scenario: 'i2v',
-    builtin: true,
-    snapshot: {
-      scenario: 'i2v',
-      engineMode: 'hud',
-      scheduleMode: 'ref2va25',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: CK_REF2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '12/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: true,
-        stepCache: 'tea',
-        stepCacheThresh: 0.3,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_inpaint_pika6',
-    name: '局部重绘 · Pika 6 步',
-    scenario: 'inpaint',
-    builtin: true,
-    snapshot: {
-      scenario: 'inpaint',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: CK_REF2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'none',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        denoise: 0.8,
-        diffDiffusion: 'auto',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  pih3Template('builtin_inpaint_pih3_4step', '局部重绘 · pi-H3 4 步', 'inpaint', 4, CK_REF2VA, { audio: 'none', denoise: 0.8, diffDiffusion: 'auto' }),
-  {
-    id: 'builtin_storyboard_8step',
-    name: '多镜头故事板 · Turbo 8 步',
-    scenario: 'storyboard',
-    builtin: true,
-    snapshot: {
-      scenario: 'storyboard',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va8',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'minimax_h3_fl2v_turbo_8step_v1.0_comfyui_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: CK_FL2VA,
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 8,
-        cfg: 1.0,
-        shift: '6/3',
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  pih3Template('builtin_storyboard_pih3_4step', '多镜头故事板 · pi-H3 4 步', 'storyboard', 4, CK_FL2VA),
-  {
-    id: 'builtin_t2v_teacache_25',
-    name: '文生视频 · 25 步 TeaCache',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va25',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '6/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: true,
-        stepCache: 'tea',
-        stepCacheThresh: 0.3,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_t2v_liteca_25',
-    name: '文生视频 · 25 步 LiteCa (v0.5.24+)',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'fl2va25',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '6/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: true,
-        stepCache: 'liteca',
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_t2v_taomate_refvsr_2k',
-    name: '文生视频 · TaoMate-RefVSR 2K (v0.5.24+)',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'fold' }],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        vramBudget: '8gb',
-        spark: true,
-        latentUpscaler: 'taomate_refvsr_2k.safetensors',
-        latentUpscalerSpec: ':denoise=0.5:steps=2',
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_i2v_int4_low_vram',
-    name: '参考生成 · INT4 模型 Pika 6 步',
-    scenario: 'i2v',
-    builtin: true,
-    snapshot: {
-      scenario: 'i2v',
-      engineMode: 'hud',
-      scheduleMode: 'pika6',
-      accelMode: 'tela',
-      seedMode: 'random',
-      quant: {},
-      loras: [{ file: 'pika_h3_flex_ref2va_v1_bf16.safetensors', strength: 1.0, mode: 'branch' }],
-      form: {
-        checkpoint: 'minimax-h3-ref2va-int4.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int4.safetensors',
-        audio: 'generate',
-        sampler: 'lcm',
-        knots: '1.0,0.972973,0.923077,0.8,0.571429,0.333333,0.0',
-        cfg: 1.0,
-        shift: '12/3',
-        vramBudget: '6gb',
-        spark: true,
-        cudaGraph: 'auto',
-        swigluQuant: true,
-      },
-    },
-  },
-  {
-    id: 'builtin_i2v_baseline_25',
-    name: '参考生成 · 25 步基线 (无加速)',
-    scenario: 'i2v',
-    builtin: true,
-    snapshot: {
-      scenario: 'i2v',
-      engineMode: 'hud',
-      scheduleMode: 'ref2va25',
-      accelMode: 'normal',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: 'minimax_h3_ref2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '12/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: false,
-        stepCache: 'off',
-        cudaGraph: 'off',
-        swigluQuant: false,
-      },
-    },
-  },
-  {
-    id: 'builtin_t2v_baseline_25',
-    name: '文生视频 · 25 步基线 (无加速)',
-    scenario: 't2v',
-    builtin: true,
-    snapshot: {
-      scenario: 't2v',
-      engineMode: 'hud',
-      scheduleMode: 'steps',
-      accelMode: 'normal',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: 'minimax_h3_fl2va_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        audio: 'generate',
-        sampler: 'euler',
-        steps: 25,
-        cfg: 1.0,
-        shift: '6/3',
-        lorasExplicitNone: true,
-        loraNone: true,
-        vramBudget: '8gb',
-        spark: false,
-        stepCache: 'off',
-        cudaGraph: 'off',
-        swigluQuant: false,
-      },
-    },
-  },
-  {
-    id: 'builtin_still_hq',
-    name: '纯图片生成 · 高清静帧',
-    scenario: 'still',
-    builtin: true,
-    snapshot: {
-      scenario: 'still',
-      engineMode: 'hud',
-      scheduleMode: '',
-      accelMode: 'tela',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        checkpoint: 'minimax_h3_image_pruned_int8_convrot.safetensors',
-        textEncoder: 'qwen3vl_32b_minimax_h3_int8_convrot.safetensors',
-        frames: 1,
-        audio: 'none',
-        outputExt: '.png',
-        imageVae: 'auto',
-        sampler: 'lcm',
-        steps: 8,
-        cfg: 1.0,
-        vramBudget: '8gb',
-        spark: true,
-        cudaGraph: 'auto',
-      },
-    },
-  },
-  {
-    id: 'builtin_upscale_2x',
-    name: '视频超分 · 2x 放大 (RelayVSR)',
-    scenario: 'upscale',
-    builtin: true,
-    snapshot: {
-      scenario: 'upscale',
-      engineMode: 'hud',
-      scheduleMode: '',
-      accelMode: 'normal',
-      seedMode: 'random',
-      loras: [],
-      form: {
-        upscaler: 'relayvsr',
-        upscalerScale: 2,
-        upscalerQuant: 'int8',
-        vramBudget: '8gb',
-        frames: 0,
-        audio: 'none',
-      },
-    },
-  },
-];
 
 function usageFilePath() {
   return path.join(path.dirname(cfg.TEMPLATES_FILE), `${path.basename(cfg.TEMPLATES_FILE, '.json')}.usage.json`);
@@ -1714,11 +621,34 @@ function scanActScales() {
   return out.sort((a, b) => a.name.localeCompare(b.name));
 }
 
+function hasSpatialResidualTensor(filePath) {
+  let fd;
+  try {
+    fd = fs.openSync(filePath, 'r');
+    const lenBuf = Buffer.alloc(8);
+    if (fs.readSync(fd, lenBuf, 0, 8, 0) !== 8) return false;
+    const headerLen = Number(lenBuf.readBigUInt64LE(0));
+    if (!Number.isFinite(headerLen) || headerLen <= 0) return false;
+    const readLen = Math.min(headerLen, 262144);
+    const hdrBuf = Buffer.alloc(readLen);
+    const got = fs.readSync(fd, hdrBuf, 0, readLen, 8);
+    return got > 0 && hdrBuf.toString('utf8', 0, got).includes('spatial_residual.');
+  } catch (_) {
+    return false;
+  } finally {
+    if (fd !== undefined) try { fs.closeSync(fd); } catch (_) {}
+  }
+}
+
 function scanLocalAssets(doctorData) {
   const roots = collectModelRoots(doctorData);
   const vaes = (doctorData && doctorData.models && Array.isArray(doctorData.models.vaes))
     ? doctorData.models.vaes.slice()
     : [];
+  const rawLatentUpscale = [
+    ...scanSubdirModels(roots, 'latent_upscale_models'),
+    ...scanSubdirModels(roots, 'h3_latent_upscalers'),
+  ];
   return {
     presets: scanPresets(),
     refmods: scanSubdirModels(roots, 'refmods'),
@@ -1727,6 +657,11 @@ function scanLocalAssets(doctorData) {
     vaes,
     // ComfyUI 的 VAELoader 同时列 vae 与 vae_approx；tela --image-vae 接受任意路径
     vaeApprox: scanSubdirModels(roots, 'vae_approx'),
+    // 专门给「二次采样」下拉使用的 3D Latent / RefVSR 放大权重（不含像素级 SEEDVR2）
+    latentUpscaleModels: rawLatentUpscale.map((m) => ({
+      ...m,
+      isRefvsr: hasSpatialResidualTensor(m.path),
+    })),
     // 放大器权重分处多个目录，--upscaler 接受 name 或 path
     upscaleModels: [
       ...scanSubdirModels(roots, 'latent_upscale_models'),
@@ -1777,11 +712,12 @@ async function runSetupCheck() {
   const paths = cfg.resolvePaths();
   const homeExists = fs.existsSync(paths.telaHome);
   const binExists = homeExists && fs.existsSync(paths.telaBin);
-  const [gpuRes, ffmpegRes, ffprobeRes, relInfo] = await Promise.all([
+  const [gpuRes, smiFullRes, ffmpegRes, ffprobeRes, relInfo] = await Promise.all([
     execQuick('nvidia-smi', ['--query-gpu=name,compute_cap,driver_version,memory.total', '--format=csv,noheader']),
+    execQuick('nvidia-smi', [], 2000),
     execQuick('where', ['ffmpeg']),
     execQuick('where', ['ffprobe']),
-    binExists ? fetchLatestRelease(false) : Promise.resolve(null),
+    binExists ? installer.fetchLatestRelease(false) : Promise.resolve(null),
   ]);
   let localVersion = (statusCache.data && statusCache.data.data && (statusCache.data.data.version || (statusCache.data.data.build && statusCache.data.data.build.version))) || '';
   if (binExists && !localVersion) {
@@ -1803,9 +739,18 @@ async function runSetupCheck() {
       error: relInfo.error || null,
     };
   }
+  let driverCuda = '';
+  let recommendedCuda = 'cu134';
+  if (smiFullRes.ok && smiFullRes.out) {
+    const cm = /CUDA (?:UMD )?Version:\s*(\d+)\.(\d+)/i.exec(smiFullRes.out);
+    if (cm) {
+      driverCuda = `${cm[1]}.${cm[2]}`;
+      recommendedCuda = parseInt(cm[1], 10) >= 13 ? 'cu134' : 'cu128';
+    }
+  }
   const gpuLines = gpuRes.ok && gpuRes.out ? gpuRes.out.split(/\r?\n/)[0].split(',').map((s) => s.trim()) : null;
   const gpu = gpuLines && gpuLines.length >= 2
-    ? { ok: true, name: gpuLines[0], cc: gpuLines[1], driver: gpuLines[2] || '', memory: gpuLines[3] || '' }
+    ? { ok: true, name: gpuLines[0], cc: gpuLines[1], driver: gpuLines[2] || '', memory: gpuLines[3] || '', driverCuda }
     : { ok: false };
 
   const candidates = [
@@ -1825,17 +770,9 @@ async function runSetupCheck() {
       detectedModelsDirs.push({ path: norm, hasModels: hasCheckpointFiles(norm) });
     }
   }
-  const officialBinExists = homeExists && fs.existsSync(paths.officialTelaBin);
-  const customBinExists = !!(paths.customTelaBin && fs.existsSync(paths.customTelaBin));
   return {
     telaHome: paths.telaHome,
     telaBin: paths.telaBin,
-    officialTelaBin: paths.officialTelaBin,
-    customTelaBin: paths.customTelaBin,
-    activeCore: paths.activeCore,
-    officialBinExists,
-    customBinExists,
-    officialIsCu134: isCu134OfficialHome(paths.telaHome),
     modelsDir: paths.modelsDir,
     outputDir: paths.outputDir,
     uploadDir: paths.uploadDir,
@@ -1844,6 +781,7 @@ async function runSetupCheck() {
     homeExists,
     binExists,
     setupState: !homeExists ? 'missing_home' : !binExists ? 'missing_bin' : 'ready',
+    recommendedCuda,
     gpu,
     ffmpeg: ffmpegRes.ok,
     ffprobe: ffprobeRes.ok,
@@ -1909,9 +847,6 @@ async function getStatus(force) {
   const configInfo = {
     telaHome: curPaths.telaHome,
     telaBin: curPaths.telaBin,
-    officialTelaBin: curPaths.officialTelaBin,
-    customTelaBin: curPaths.customTelaBin,
-    activeCore: curPaths.activeCore,
     modelsDir: curPaths.modelsDir,
     outputDir: curPaths.outputDir,
     uploadDir: curPaths.uploadDir,
@@ -1947,6 +882,70 @@ function listOutputs() {
   return out.sort((a, b) => b.mtime - a.mtime);
 }
 
+/** 列出输出目录中的 .safetensors 隐空间分段文件（供 tela decode 与无损 --extend 使用） */
+function listLatents() {
+  const out = [];
+  let entries = [];
+  try { entries = fs.readdirSync(cfg.OUTPUT_DIR, { withFileTypes: true }); } catch (_) { return out; }
+  for (const e of entries) {
+    if (!e.isFile() || path.extname(e.name).toLowerCase() !== '.safetensors') continue;
+    const full = path.join(cfg.OUTPUT_DIR, e.name);
+    let st;
+    try { st = fs.statSync(full); } catch (_) { continue; }
+    out.push({
+      name: e.name,
+      path: full.replace(/\\/g, '/'),
+      url: '/files/' + encodeURIComponent(e.name),
+      size: st.size,
+      mtime: st.mtimeMs,
+    });
+  }
+  return out.sort((a, b) => b.mtime - a.mtime);
+}
+
+/** 读取 presets/recipes.json（tela pull 配方列表） */
+function listPullRecipes() {
+  const candidates = [
+    process.env.TELA_RECIPES,
+    path.join(cfg.TELA_HOME, 'presets', 'recipes.json'),
+    path.join(path.dirname(cfg.TELA_BIN), '..', 'presets', 'recipes.json'),
+  ].filter(Boolean);
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const raw = JSON.parse(fs.readFileSync(fp, 'utf8'));
+      const recs = raw && typeof raw === 'object' ? (raw.recipes || raw) : {};
+      if (!recs || typeof recs !== 'object') continue;
+      const list = [];
+      for (const [name, obj] of Object.entries(recs)) {
+        if (!obj || typeof obj !== 'object' || !Array.isArray(obj.components)) continue;
+        list.push({
+          name,
+          description: obj.description || '',
+          license: obj.license || null,
+          components: obj.components.map((c) => ({
+            name: c.name,
+            default: c.default,
+            auto: c.auto || null,
+            variants: Array.isArray(c.variants)
+              ? c.variants.map((v) => ({ format: v.format, dest: v.dest, bytes: v.bytes || 0, repo: v.repo || '' }))
+              : [],
+          })),
+        });
+      }
+      return { source: fp.replace(/\\/g, '/'), recipes: list };
+    } catch (_) { /* 尝试下一路径 */ }
+  }
+  return { source: '', recipes: [] };
+}
+
+function classifyUploadKind(ext) {
+  if (['.png', '.jpg', '.jpeg', '.webp', '.gif', '.bmp'].includes(ext)) return 'image';
+  if (['.mp4', '.webm', '.mov', '.mkv', '.avi'].includes(ext)) return 'video';
+  if (['.wav', '.mp3', '.m4a', '.flac', '.ogg', '.aac', '.opus'].includes(ext)) return 'audio';
+  return 'file';
+}
+
 function listUploads() {
   const out = [];
   let entries = [];
@@ -1956,11 +955,7 @@ function listUploads() {
     const full = path.join(cfg.UPLOAD_DIR, e.name);
     let st;
     try { st = fs.statSync(full); } catch (err) { continue; }
-    const ext = path.extname(e.name).toLowerCase();
-    let kind = 'file';
-    if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(ext)) kind = 'image';
-    else if (['.mp4', '.webm', '.mov', '.mkv'].includes(ext)) kind = 'video';
-    else if (['.wav', '.mp3', '.m4a', '.flac', '.ogg'].includes(ext)) kind = 'audio';
+    const kind = classifyUploadKind(path.extname(e.name).toLowerCase());
     out.push({ name: e.name, path: full.replace(/\\/g, '/'), size: st.size, mtime: st.mtimeMs, kind });
   }
   return out.sort((a, b) => b.mtime - a.mtime);
@@ -2128,14 +1123,15 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, check: await runSetupCheck() });
     }
     if (pathname === '/api/setup/install' && method === 'GET') {
-      return sendJson(res, 200, { ok: true, install: installTask });
+      return sendJson(res, 200, { ok: true, install: installer.getInstallTask() });
     }
     if (pathname === '/api/setup/install' && method === 'POST') {
       const ct = String(req.headers['content-type'] || '');
       if (!ct.includes('application/json')) {
         return sendErr(res, 415, 'Content-Type 必须为 application/json');
       }
-      if (installTask.state === 'downloading' || installTask.state === 'extracting') {
+      const curTask = installer.getInstallTask();
+      if (curTask.state === 'downloading' || curTask.state === 'extracting') {
         return sendErr(res, 409, '已有安装任务正在进行中');
       }
       const body = await readJson(req, 64 * 1024);
@@ -2148,35 +1144,8 @@ const server = http.createServer(async (req, res) => {
       const cudaVariant = body.cudaVariant === 'cu128' ? 'cu128' : 'cu134';
       const mirror = normalizeMirror(body.mirror);
       if (mirror === null) return sendErr(res, 400, '无效的下载线路');
-      runOneClickInstall(targetHome, cudaVariant, mirror);
-      return sendJson(res, 200, { ok: true, install: installTask });
-    }
-    if (pathname === '/api/setup/install-custom' && method === 'POST') {
-      const ct = String(req.headers['content-type'] || '');
-      if (!ct.includes('application/json')) {
-        return sendErr(res, 415, 'Content-Type 必须为 application/json');
-      }
-      if (installTask.state === 'downloading' || installTask.state === 'extracting') {
-        return sendErr(res, 409, '已有安装任务正在进行中');
-      }
-      const body = await readJson(req, 64 * 1024);
-      if (!body || typeof body !== 'object' || Array.isArray(body)) {
-        return sendErr(res, 400, '请求体必须是 JSON 对象');
-      }
-      const mirror = normalizeMirror(body.mirror);
-      if (mirror === null) return sendErr(res, 400, '无效的下载线路');
-      const curPaths = cfg.resolvePaths();
-      if (!isCu134OfficialHome(curPaths.telaHome)) {
-        return sendErr(res, 400, '当前自定义核心补丁仅支持 CUDA 13.4，请先安装官方 CUDA 13.4 版本。');
-      }
-      const customBin = curPaths.customTelaBin;
-      const customTargetDir = customBin
-        && path.basename(customBin).toLowerCase() === 'tela.exe'
-        && path.basename(path.dirname(customBin)).toLowerCase() === 'bin'
-        ? path.dirname(path.dirname(customBin))
-        : `${curPaths.telaHome.replace(/[\\/]+$/, '')}-custom`;
-      runCustomPatchInstall(curPaths.telaHome, customTargetDir, mirror);
-      return sendJson(res, 200, { ok: true, install: installTask });
+      installer.runOneClickInstall(targetHome, cudaVariant, mirror);
+      return sendJson(res, 200, { ok: true, install: installer.getInstallTask() });
     }
     if (pathname === '/api/setup/config' && method === 'POST') {
       const ct = String(req.headers['content-type'] || '');
@@ -2187,36 +1156,57 @@ const server = http.createServer(async (req, res) => {
       if (!body || typeof body !== 'object' || Array.isArray(body)) {
         return sendErr(res, 400, '配置必须是 JSON 对象');
       }
-      for (const k of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir', 'customTelaBin']) {
+      for (const k of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir']) {
         if (body[k] !== undefined && (typeof body[k] !== 'string' || body[k].includes('\0'))) {
           return sendErr(res, 400, `无效的路径字段: ${k}`);
         }
-      }
-      if (body.activeCore !== undefined && body.activeCore !== 'official' && body.activeCore !== 'custom') {
-        return sendErr(res, 400, 'activeCore 必须是 official 或 custom');
       }
       if (body.modelsDir && body.modelsDir.trim() && !fs.existsSync(body.modelsDir.trim())) {
         return sendErr(res, 400, `指定的模型目录不存在：${body.modelsDir.trim()}`);
       }
       const prevPaths = cfg.resolvePaths();
-      const nextCustomBin = body.customTelaBin !== undefined ? cfg.cleanPath(body.customTelaBin) : prevPaths.customTelaBin;
-      const nextCore = body.activeCore !== undefined ? body.activeCore : prevPaths.activeCore;
-      if (nextCustomBin && !fs.existsSync(nextCustomBin)) {
-        return sendErr(res, 400, `指定的自定义核心文件不存在：${nextCustomBin}`);
-      }
-      if (nextCore === 'custom' && !nextCustomBin) {
-        return sendErr(res, 400, '切换到自定义核心前，请先填写自定义 tela.exe 路径');
-      }
       cfg.saveUserConfig(body);
       const nextPaths = cfg.resolvePaths();
       if (nextPaths.telaBin !== prevPaths.telaBin) {
-        try { await jobs.stopResident(); } catch (_) { /* 切换核心时停旧常驻失败忽略 */ }
+        try { await jobs.stopResident(); } catch (_) { /* 切换路径时停旧常驻失败忽略 */ }
       }
       capCache = null;
       statusCache = { at: 0, data: null };
       const st = await getStatus(true);
       if (st && typeof st === 'object') st.resident = jobs.residentStatus();
       return sendJson(res, 200, { ok: true, status: st, check: await runSetupCheck() });
+    }
+    if (pathname === '/api/pick-dir' && method === 'POST') {
+      if (process.platform !== 'win32') return sendErr(res, 501, '仅 Windows 支持系统目录选择器');
+      const body = await readJson(req, 16 * 1024).catch(() => ({}));
+      const initial = (body && typeof body.initial === 'string' && !body.initial.includes('\0')) ? body.initial.trim() : '';
+      const title = (body && typeof body.title === 'string' && !body.title.includes('\0')) ? body.title.trim() : '选择目录';
+      const psScript = [
+        'Add-Type -AssemblyName System.Windows.Forms',
+        '$d = New-Object System.Windows.Forms.FolderBrowserDialog',
+        '$d.Description = $env:PICK_DIR_TITLE',
+        '$d.UseDescriptionForTitle = $true',
+        'if ($env:PICK_DIR_INIT -and (Test-Path -LiteralPath $env:PICK_DIR_INIT)) { $d.SelectedPath = $env:PICK_DIR_INIT }',
+        '$top = New-Object System.Windows.Forms.Form; $top.TopMost = $true',
+        'if ($d.ShowDialog($top) -eq [System.Windows.Forms.DialogResult]::OK) { [Console]::OutputEncoding = [System.Text.Encoding]::UTF8; Write-Output $d.SelectedPath }',
+        '$top.Dispose()',
+      ].join('; ');
+      const picked = await new Promise((resolve, reject) => {
+        const p = spawn('powershell.exe', ['-NoProfile', '-STA', '-Command', psScript], {
+          env: { ...process.env, PICK_DIR_INIT: initial, PICK_DIR_TITLE: title },
+          windowsHide: true,
+        });
+        let out = '';
+        let err = '';
+        p.stdout.on('data', (c) => { out += c.toString('utf8'); });
+        p.stderr.on('data', (c) => { err += c.toString('utf8'); });
+        p.on('error', reject);
+        p.on('close', (code) => {
+          if (code !== 0 && err.trim()) return reject(new Error(err.trim()));
+          resolve(out.trim());
+        });
+      });
+      return sendJson(res, 200, { ok: true, path: picked ? picked.replace(/\\/g, '/') : '', cancelled: !picked });
     }
 
     // ── API: 常驻推理服务控制 ──────────────────────
@@ -2232,11 +1222,16 @@ const server = http.createServer(async (req, res) => {
     }
     if (pathname === '/api/resident/start' && method === 'POST') {
       const body = await readJson(req, 1024 * 1024);
+      const idleSec = body.idleUnloadSeconds !== undefined && body.idleUnloadSeconds !== ''
+        ? Math.max(0, Math.min(31536000, Math.round(Number(body.idleUnloadSeconds) || 0)))
+        : 0;
       jobs.ensureResident({
         checkpoint: body.checkpoint || '',
         textEncoder: body.textEncoder || '',
         vramBudget: body.vramBudget || '',
         preloadCodecs: body.preloadCodecs || '',
+        startFree: !!body.startFree,
+        idleUnloadSeconds: idleSec,
       }).catch(() => {});
       return sendJson(res, 200, { ok: true, resident: jobs.residentStatus() });
     }
@@ -2397,6 +1392,54 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
     }
 
+    // ── API: Latent 拼接解码 (tela decode, v0.6.0+) ─
+    if (pathname === '/api/latents' && method === 'GET') {
+      return sendJson(res, 200, { ok: true, files: listLatents(), outputDir: cfg.OUTPUT_DIR.replace(/\\/g, '/') });
+    }
+    if (pathname === '/api/decode/preview' && method === 'POST') {
+      const body = await readJson(req, 4 * 1024 * 1024);
+      const form = body.form || body || {};
+      const { args, pretty } = buildDecodeArgs(form);
+      const v = validateDecode(form);
+      return sendJson(res, 200, { ok: true, args, cmd: `tela decode ${pretty}`, errors: v.errors, warnings: v.warnings });
+    }
+    if (pathname === '/api/decode' && method === 'POST') {
+      const body = await readJson(req, 4 * 1024 * 1024);
+      const form = { ...(body.form || body || {}) };
+      const v = validateDecode(form);
+      if (v.errors.length) return sendJson(res, 400, { ok: false, errors: v.errors, warnings: v.warnings });
+      const job = jobs.create(form, { kind: 'decode' });
+      return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
+    }
+
+    // ── API: 官方模型配方拉取 (tela pull, v0.5.26+) ─
+    if (pathname === '/api/pull/recipes' && method === 'GET') {
+      const capabilities = await detectCapabilities(false);
+      const info = listPullRecipes();
+      return sendJson(res, 200, {
+        ok: true,
+        available: !!capabilities.pull,
+        writeDir: primaryModelsDir().replace(/\\/g, '/'),
+        source: info.source,
+        recipes: info.recipes,
+      });
+    }
+    if (pathname === '/api/pull/preview' && method === 'POST') {
+      const body = await readJson(req, 1024 * 1024);
+      const form = body.form || body || {};
+      const { args, pretty } = buildPullArgs(form);
+      const v = validatePull(form);
+      return sendJson(res, 200, { ok: true, args, cmd: `tela pull ${pretty}`, errors: v.errors, warnings: v.warnings });
+    }
+    if (pathname === '/api/pull' && method === 'POST') {
+      const body = await readJson(req, 1024 * 1024);
+      const form = { ...(body.form || body || {}) };
+      const v = validatePull(form);
+      if (v.errors.length) return sendJson(res, 400, { ok: false, errors: v.errors, warnings: v.warnings });
+      const job = jobs.create(form, { kind: 'pull' });
+      return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
+    }
+
     // ── API: 多镜头故事板 ──────────────────────────
     if (pathname === '/api/storyboards' && method === 'GET') {
       return sendJson(res, 200, { ok: true, storyboards: listStoryboards(), dir: getStoryboardDir().replace(/\\/g, '/') });
@@ -2463,11 +1506,7 @@ const server = http.createServer(async (req, res) => {
           }
         }
         if (!dest) continue;
-        const extLower = ext.toLowerCase();
-        let kind = 'file';
-        if (['.png', '.jpg', '.jpeg', '.webp', '.gif'].includes(extLower)) kind = 'image';
-        else if (['.mp4', '.webm', '.mov', '.mkv'].includes(extLower)) kind = 'video';
-        else if (['.wav', '.mp3', '.m4a', '.flac', '.ogg'].includes(extLower)) kind = 'audio';
+        const kind = classifyUploadKind(ext.toLowerCase());
         saved.push({
           name: finalName,
           stored: finalName,
@@ -2495,6 +1534,18 @@ const server = http.createServer(async (req, res) => {
         const v = validateQuantize(form);
         if (v.errors.length) return sendJson(res, 400, { ok: false, errors: v.errors, warnings: v.warnings });
         const job = jobs.create(form, { kind: 'quantize' });
+        return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
+      }
+      if (kind === 'decode') {
+        const v = validateDecode(form);
+        if (v.errors.length) return sendJson(res, 400, { ok: false, errors: v.errors, warnings: v.warnings });
+        const job = jobs.create(form, { kind: 'decode' });
+        return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
+      }
+      if (kind === 'pull') {
+        const v = validatePull(form);
+        if (v.errors.length) return sendJson(res, 400, { ok: false, errors: v.errors, warnings: v.warnings });
+        const job = jobs.create(form, { kind: 'pull' });
         return sendJson(res, 200, { ok: true, job: jobs.summary(job) });
       }
       if (Array.isArray(form.shots) && form.shots.length > 0 && !form.shotsPath) {
@@ -2613,7 +1664,7 @@ const server = http.createServer(async (req, res) => {
     if (m && method === 'GET') {
       const job = jobs.get(m[1]);
       if (!job) return sendErr(res, 404, '任务不存在');
-      return sendJson(res, 200, { ok: true, job: jobs.summary(job), logs: job.logs.slice(-500) });
+      return sendJson(res, 200, { ok: true, job: jobs.summary(job), logs: job.logs.slice(-500), cli: job._cli || [] });
     }
     if (m && method === 'DELETE') {
       const df = u.searchParams.get('deleteFiles');
@@ -2679,10 +1730,11 @@ const server = http.createServer(async (req, res) => {
       };
 
       // 初始快照
-      send('snapshot', { job: jobs.summary(job), logs: job.logs.slice(-300), preview: job._preview || null });
+      send('snapshot', { job: jobs.summary(job), logs: job.logs.slice(-300), cli: job._cli || [], preview: job._preview || null });
 
       const unsub = jobs.subscribe(job.id, (event, payload) => {
         if (event === 'job:log') send('log', payload);
+        else if (event === 'job:cli') send('cli', payload);
         else if (event === 'job:state') send('state', payload);
         else if (event === 'job:update') send('update', payload);
         else if (event === 'job:preview') send('preview', payload);

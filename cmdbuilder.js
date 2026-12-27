@@ -46,8 +46,8 @@ function validate(form, opts) {
   const hasFrom = !isEmpty(f.fromFile);
 
   if (hasShots) {
-    if (f.engineMode === 'resident') {
-      errors.push({ field: 'shots', msg: '--shots 多镜头故事板仅支持 CLI 模式（HUD / Cold Start），请切换推理方式' });
+    if (f.engineMode === 'resident' && caps.serveShots === false) {
+      errors.push({ field: 'shots', msg: '当前 tela 版本常驻服务不支持 --shots 多镜头，请升级至 v0.5.26+ 或切换至 CLI 模式' });
     }
     if (!isEmpty(f.prompt)) {
       errors.push({ field: 'shots', msg: '--shots 多镜头故事板不能与 --prompt 同用' });
@@ -309,9 +309,151 @@ function validate(form, opts) {
     }
   }
 
-  // --latent-upscaler split 模式与窗口化互斥
-  if (!isEmpty(f.latentUpscaler) && windowed && /:\d+\+\d+/.test(String(f.latentUpscalerSpec || ''))) {
-    errors.push({ field: 'latentUpscalerSpec', msg: '--latent-upscaler split 模式（:<S1>+<S2>）不能与 --window-frames 同用' });
+  // --latent-upscaler 官方互斥与参数校验（对齐 options.cpp / upscale.cpp）
+  const hasLatentUp = !isEmpty(f.latentUpscaler);
+  const luSpec = String(f.latentUpscalerSpec || '').trim();
+  const luHeadLower = String(f.latentUpscaler || '').trim().toLowerCase();
+  const luSameSize = luHeadLower === 'none' || luHeadLower === 'off';
+  const selfLiftSplit = hasLatentUp ? luSpec.match(/(?:^|:)(\d+)\+(\d+)(?=$|:)/) : null;
+  const luSplitSigmaM = hasLatentUp ? luSpec.match(/(?:^|:)split=([^:]+)/i) : null;
+  const luHasDenoise = hasLatentUp && /(?:^|:)denoise=[^:]+/i.test(luSpec);
+  const luTwoStage = !!(selfLiftSplit || luHasDenoise);
+
+  if (hasLatentUp) {
+    if (luSameSize && !luHasDenoise) {
+      errors.push({ field: 'latentUpscalerSpec', msg: '同尺寸原地重绘（none）必须指定 :denoise=<d>' });
+    }
+    if (selfLiftSplit && luHasDenoise) {
+      errors.push({ field: 'latentUpscalerSpec', msg: '分段模式 :<S1>+<S2> 不能与 :denoise=<d> 同用' });
+    }
+    if (luSplitSigmaM && !selfLiftSplit) {
+      errors.push({ field: 'latentUpscalerSpec', msg: ':split=<sigma> 只能配合分段模式 :<S1>+<S2> 使用，不能用于 :denoise= 重绘模式' });
+    }
+    if (selfLiftSplit && windowed) {
+      errors.push({ field: 'latentUpscalerSpec', msg: '--latent-upscaler split 模式（:<S1>+<S2>）不能与 --window-frames 同用' });
+    }
+    if (!isEmpty(f.upscaler) && f.upscaler !== 'off') {
+      errors.push({ field: 'upscaler', msg: '--latent-upscaler 不能与像素级 --upscaler 同用' });
+    }
+    if (BOOL_TRUE(f.remake)) {
+      errors.push({ field: 'remake', msg: '--latent-upscaler 不能与 --remake 同用' });
+    }
+    if (BOOL_TRUE(f.facefix)) {
+      errors.push({ field: 'facefix', msg: '--latent-upscaler 不能与 --facefix 同用' });
+    }
+    if (luTwoStage && !isEmpty(f.controlnet)) {
+      errors.push({ field: 'controlnet', msg: '--latent-upscaler 两段模式（split/refine）不能与 --controlnet 同用' });
+    }
+    if (!isEmpty(f.stopAfterStep) || !isEmpty(f.resumeStep)) {
+      errors.push({ field: 'stopAfterStep', msg: '--latent-upscaler 不能与 --stop-after-step 或 --resume-step 同用' });
+    }
+  }
+  if (selfLiftSplit) {
+    const s1 = Number(selfLiftSplit[1]);
+    const s2 = Number(selfLiftSplit[2]);
+    if (!isEmpty(f.knots)) {
+      const pts = String(f.knots).split(',').map((s) => s.trim()).filter(Boolean);
+      if (pts.length >= 2 && pts.length - 1 !== s1 + s2) {
+        errors.push({ field: 'knots', msg: `SelfLift split ${s1}+${s2} 要求采样表步数为 ${s1 + s2}（当前 --knots 为 ${pts.length - 1} 步）` });
+      }
+      if (luSplitSigmaM && pts.length >= s1) {
+        const sp = Number(luSplitSigmaM[1]);
+        const prevSigma = Number(pts[s1 - 1]);
+        if (!Number.isFinite(sp) || sp <= 0 || sp >= prevSigma) {
+          errors.push({ field: 'latentUpscalerSpec', msg: `:split=${luSplitSigmaM[1]} 必须小于一采倒数节点 sigma（当前应 < ${prevSigma}）` });
+        }
+      }
+    } else if (!isEmpty(f.steps) && num(f.steps) !== s1 + s2) {
+      errors.push({ field: 'steps', msg: `SelfLift split ${s1}+${s2} 要求总步数 --steps=${s1 + s2}（当前为 ${f.steps}）` });
+    }
+  }
+  // split + --dwd-adapter 实测可用（tela 0.5.26+）；只挂 LoRA 不挂 DWD 头会走普通 VAE 解码，画质明显下降
+  if (hasLatentUp && isEmpty(f.dwdAdapter) && Array.isArray(f.loras) && f.loras.some((l) => l && /dwd_adapter/i.test(String(l.file || '')))) {
+    warnings.push({ field: 'dwdAdapter', msg: 'DWD 适配器只作为 --lora 加载时不会启用 DWD 解码头，最终走普通 VAE 解码，画质会明显变差；请在「DWD 适配器」里选中同一文件' });
+  }
+  if (hasLatentUp && /:sampler=/i.test(luSpec) && !caps.latentUpscalerSampler) {
+    errors.push({ field: 'latentUpscalerSpec', msg: '当前 tela 版本不支持 :sampler= 修饰符，请升级至 v0.5.26+' });
+  }
+  if (hasLatentUp) {
+    const swM = luSpec.match(/(?:^|:)spark-warmup=([^:]+)/i);
+    if (swM) {
+      const swv = num(swM[1]);
+      if (Number.isNaN(swv) || swv < 0 || swv > 1) {
+        errors.push({ field: 'latentUpscalerSpec', msg: ':spark-warmup=<0..1> 必须为 0 ~ 1 之间的数值' });
+      } else if (!luTwoStage) {
+        errors.push({ field: 'latentUpscalerSpec', msg: ':spark-warmup 仅用于两段模式（:<S1>+<S2> 或 :denoise=），不能用于仅放大模式' });
+      }
+    }
+    if (luTwoStage && !luSameSize && Array.isArray(f.extends) && f.extends.some((e) => e && /\.safetensors$/i.test(String(e.path || '').trim()))) {
+      errors.push({ field: 'latentUpscalerSpec', msg: '无损 Latent --extend (.safetensors) 不能与改变尺寸的两段式 --latent-upscaler 同用；请改用仅放大、同尺寸重绘 (none:denoise=) 或视频 --extend' });
+    }
+  }
+  if (!isEmpty(f.dwdAdapter) && Array.isArray(f.loras)) {
+    const dwdBase = String(f.dwdAdapter).trim().replace(/^.*[\\/]/, '').toLowerCase();
+    if (dwdBase && f.loras.some((l) => l && !isEmpty(l.file) && String(l.file).trim().replace(/^.*[\\/]/, '').toLowerCase() === dwdBase)) {
+      warnings.push({ field: 'loras', msg: '--dwd-adapter 与 --lora 包含同名权重，构建命令时将自动跳过重复的 --lora' });
+    }
+  }
+
+  // --prefix-noise-aug（v0.6.0+）
+  if (!isEmpty(f.prefixNoiseAug)) {
+    const aug = num(f.prefixNoiseAug);
+    if (Number.isNaN(aug) || aug < 0 || aug > 0.5) {
+      errors.push({ field: 'prefixNoiseAug', msg: '--prefix-noise-aug 必须为 0 ~ 0.5 之间的数值（推荐 0.05 ~ 0.10）' });
+    } else if (aug > 0) {
+      const pnaConflicts = [];
+      if (!isEmpty(f.dubVideo)) pnaConflicts.push('--dub');
+      if (!isEmpty(f.canvas)) pnaConflicts.push('--canvas');
+      if (!isEmpty(f.mask)) pnaConflicts.push('--mask');
+      if (BOOL_TRUE(f.facefix)) pnaConflicts.push('--facefix');
+      if (pnaConflicts.length) {
+        errors.push({ field: 'prefixNoiseAug', msg: `--prefix-noise-aug 不能与 ${pnaConflicts.join('、')} 同用` });
+      }
+    }
+  }
+
+  // --extend 锚点校验
+  if (Array.isArray(f.extends)) {
+    for (const e of f.extends) {
+      if (e && !isEmpty(e.anchor) && !['head', 'tail'].includes(String(e.anchor).trim().toLowerCase())) {
+        errors.push({ field: 'extends', msg: `--extend 锚点仅支持 head 或 tail（当前为 ${e.anchor}）` });
+      }
+    }
+  }
+
+  if (!isEmpty(f.stopAfterStep)) {
+    const k = num(f.stopAfterStep);
+    if (Number.isNaN(k) || !Number.isInteger(k) || k < 1) {
+      errors.push({ field: 'stopAfterStep', msg: '--stop-after-step 必须为 ≥ 1 的整数' });
+    }
+    if (!isEmpty(f.dwdAdapter)) {
+      errors.push({ field: 'dwdAdapter', msg: '--stop-after-step 不能与 --dwd-adapter 同用；请清空 DWD 适配器' });
+    }
+    if (BOOL_TRUE(f.remake)) {
+      errors.push({ field: 'remake', msg: '--stop-after-step 不能与 --remake 同用' });
+    }
+    if (!isEmpty(f.dubVideo)) {
+      errors.push({ field: 'dubVideo', msg: '--stop-after-step 不能与 --dub 同用' });
+    }
+    if (!isEmpty(f.outputPath) && !/\.safetensors$/i.test(String(f.outputPath))) {
+      warnings.push({ field: 'outputPath', msg: '--stop-after-step 需要输出 .safetensors 文件，提交时将自动改写扩展名' });
+    }
+  }
+
+  if (!isEmpty(f.resumeStep)) {
+    const k = num(f.resumeStep);
+    if (Number.isNaN(k) || !Number.isInteger(k) || k < 1) {
+      errors.push({ field: 'resumeStep', msg: '--resume-step 必须为 ≥ 1 的整数' });
+    }
+    if (isEmpty(f.canvas) || !/\.safetensors$/i.test(String(f.canvas).trim())) {
+      errors.push({ field: 'canvas', msg: '--resume-step 需要指定 --stop-after-step 导出的 .safetensors 画布' });
+    }
+    if (!isEmpty(f.denoise) && num(f.denoise) < 1) {
+      errors.push({ field: 'denoise', msg: '--resume-step 不能与 --denoise < 1.0 同用' });
+    }
+    if (!isEmpty(f.spectral) && f.spectral !== 'off') {
+      errors.push({ field: 'spectral', msg: '--resume-step 不能与 --spectral 同用' });
+    }
   }
 
   // 多视频 + pcrg / ref-mask
@@ -515,11 +657,15 @@ function refmodSpec(m) {
   return parts.join(':');
 }
 
-/** 把 Extend 条目拼成 --extend 的值：<path>[:<frames>][:at=<idx>][:no-audio][:soft] */
+/** 把 Extend 条目拼成 --extend 的值：<path>[:<frames>][:at=<idx>][:head|:tail][:no-audio][:soft] */
 function extendSpec(e) {
   let spec = String(e.path).trim();
   if (!isEmpty(e.frames) && !Number.isNaN(num(e.frames))) spec += `:${Math.round(num(e.frames))}`;
   if (!isEmpty(e.at) && !Number.isNaN(num(e.at))) spec += `:at=${Math.round(num(e.at))}`;
+  if (!isEmpty(e.anchor)) {
+    const a = String(e.anchor).trim().toLowerCase();
+    if (a === 'head' || a === 'tail') spec += `:${a}`;
+  }
   if (BOOL_TRUE(e.noAudio)) spec += ':no-audio';
   if (BOOL_TRUE(e.soft)) spec += ':soft';
   return spec;
@@ -607,7 +753,7 @@ function buildArgs(form, opts) {
     'upscaler', 'upscalerPath', 'upscalerScale', 'upscalerVae', 'upscalerQuant',
     'upscalerDetail', 'upscalerInterval', 'upscalerColorFix', 'upscalerBatch',
     'upscalerOverlap', 'upscalerTile', 'upscalerTileOverlap', 'upscalerNoise', 'upscalerSeed',
-    'latentUpscaler', 'latentUpscalerSpec', 'spectral', 'spectralSpec', 'previewMode',
+    'latentUpscaler', 'latentUpscalerSpec', 'stopAfterStep', 'stopPreview', 'spectral', 'spectralSpec', 'previewMode',
     'controlnet', 'controlVideo',
     'quant', 'outputPath', 'outputExt', 'overwrite', 'offline', 'extraArgs', 'scenario', 'lorasExplicitNone', 'loraNone', 'engineMode',
   ]);
@@ -645,7 +791,7 @@ function buildArgs(form, opts) {
     }
 
     if (def.type === 'select' || def.type === 'vaeselect' || def.type === 'presetselect') {
-      if (def.default !== undefined && String(raw) === String(def.default)) continue;
+      if (def.default !== undefined && !def.emitDefault && String(raw) === String(def.default)) continue;
       push(def.flag, String(raw));
       continue;
     }
@@ -698,8 +844,10 @@ function buildArgs(form, opts) {
   if (!isUpscaleOnly) {
     if (Array.isArray(f.loras)) {
       const preQuantized = /int4|nvfp4/.test(String(f.checkpoint || '').toLowerCase());
+      const dwdBase = !isEmpty(f.dwdAdapter) ? String(f.dwdAdapter).trim().replace(/^.*[\\/]/, '').toLowerCase() : '';
       const specs = f.loras
         .filter((l) => l && !isEmpty(l.file))
+        .filter((l) => !dwdBase || String(l.file).trim().replace(/^.*[\\/]/, '').toLowerCase() !== dwdBase)
         .map((l) => loraSpec(preQuantized && (!l.mode || l.mode === 'none') ? { ...l, mode: 'branch' } : l));
       if (specs.length === 0 && f.lorasExplicitNone) {
         args.push('--lora', 'none');
@@ -731,12 +879,41 @@ function buildArgs(form, opts) {
     args.push('--spectral', spec);
   }
 
-  // ── Latent 超分 / TaoMate-RefVSR ─────────────────
+  // ── 二次采样：Latent 超分 / SelfLift / TaoMate-RefVSR ─
   if (!isUpscaleOnly && caps.latentUpscaler && !isEmpty(f.latentUpscaler)) {
     let spec = String(f.latentUpscaler).trim();
     const mod = String(f.latentUpscalerSpec || '').trim();
     if (mod) spec += mod.startsWith(':') ? mod : `:${mod}`;
     args.push('--latent-upscaler', spec);
+  }
+
+  // ── 二次采样：停步导出 Latent（v0.5.26+）─────
+  if (!isUpscaleOnly && caps.stopAfterStep && !isEmpty(f.stopAfterStep)) {
+    args.push('--stop-after-step', String(Math.round(num(f.stopAfterStep))));
+    if (BOOL_TRUE(f.stopPreview) && !isEmpty(f.outputPath)) {
+      const previewPath = String(f.outputPath).replace(/\.safetensors$/i, '_preview.mp4');
+      args.push('--stop-preview', previewPath);
+    } else if (typeof f.stopPreview === 'string' && f.stopPreview.trim() && !/^(off|false|0|on|true|1)$/i.test(f.stopPreview.trim())) {
+      args.push('--stop-preview', f.stopPreview.trim());
+    }
+  }
+
+  // 这些模式与自动分窗互斥：用户未显式设置 windowFrames 时强制单窗
+  const extraHasWindowFrames = !isEmpty(f.extraArgs) && /(?:^|\s)--window-frames(?:\s|=|$)/.test(String(f.extraArgs));
+  if (!isUpscaleOnly && !args.includes('--window-frames') && !extraHasWindowFrames) {
+    const hasLatentUp = caps.latentUpscaler && !isEmpty(f.latentUpscaler);
+    const isSelfLiftSplit = hasLatentUp && /(?:^|:)\d+\+\d+(?=$|:)/.test(String(f.latentUpscalerSpec || ''));
+    const hasDwd = !isEmpty(f.dwdAdapter);
+    const hasSpectral = caps.spectral && f.spectral && f.spectral !== 'off';
+    const isPiH3 = hasDwd && (/^pih3_/i.test(String(f.scheduleMode || '')) || /pi[-_]?h3/i.test(String(f.dwdAdapter || '')));
+    const rawFrames = isEmpty(f.frames) ? 73 : num(f.frames);
+    if (isPiH3 && hasLatentUp && !hasShotsPath && !Number.isNaN(rawFrames) && rawFrames >= 5) {
+      // shortcut: tela 0.5.26~0.6.1 二采 plan_windows 在 window_frames==0 时仍会走 fit_fn 自动分窗导致 DWD 报错；传覆盖全片的正帧数可折叠回单窗，待上游修复后回退为 '0'
+      const fullWindowFrames = Math.min(1433, Math.max(22, 5 + 17 * Math.ceil((rawFrames - 5) / 17)));
+      args.push('--window-frames', String(fullWindowFrames));
+    } else if (isSelfLiftSplit || hasDwd || hasSpectral) {
+      args.push('--window-frames', '0');
+    }
   }
 
   // ── 超分修饰符 ───────────────────────────────────
@@ -746,7 +923,7 @@ function buildArgs(form, opts) {
     const sc = num(f.upscalerScale);
     if (!Number.isNaN(sc) && sc !== 2) spec += `:x${sc}`;
     if (!isEmpty(f.upscalerVae)) spec += `:vae=${String(f.upscalerVae).trim()}`;
-    if (f.upscalerQuant && f.upscalerQuant !== 'int8') spec += `:quant=${f.upscalerQuant}`;
+    if (f.upscalerQuant && f.upscalerQuant !== 'auto') spec += `:quant=${f.upscalerQuant}`;
     if (!isEmpty(f.upscalerDetail)) spec += `:detail=${num(f.upscalerDetail)}`;
     if (!isEmpty(f.upscalerInterval)) spec += `:interval=${Math.round(num(f.upscalerInterval))}`;
     if (!isEmpty(f.upscalerColorFix)) spec += `:color-fix=${f.upscalerColorFix}`;
@@ -975,6 +1152,150 @@ function buildQuantizeArgs(form) {
   return { args, pretty: prettyArgs(args) };
 }
 
+function validateDecode(form) {
+  const errors = [];
+  const warnings = [];
+  const f = form || {};
+  const inputs = Array.isArray(f.inputs) ? f.inputs.filter((it) => it && !isEmpty(it.path)) : [];
+  if (inputs.length === 0) {
+    errors.push({ field: 'inputs', msg: 'tela decode 至少需要 1 个 .safetensors 隐空间分段文件' });
+  } else if (inputs.length > 64) {
+    errors.push({ field: 'inputs', msg: 'tela decode 最多支持拼接 64 个分段' });
+  }
+  inputs.forEach((it, idx) => {
+    const p = String(it.path).trim();
+    if (p.includes('..')) errors.push({ field: 'inputs', msg: `第 ${idx + 1} 段路径不能包含 ..` });
+    if (!/\.safetensors$/i.test(p)) errors.push({ field: 'inputs', msg: `第 ${idx + 1} 段必须是 .safetensors 文件` });
+    if (!isEmpty(it.overlap)) {
+      const ov = String(it.overlap).trim().toLowerCase();
+      if (idx === 0) {
+        errors.push({ field: 'inputs', msg: '第 1 段不支持设置 :overlap=' });
+      } else if (ov !== 'auto') {
+        const n = num(ov);
+        if (!Number.isInteger(n) || n <= 0) {
+          errors.push({ field: 'inputs', msg: `第 ${idx + 1} 段 overlap 需为 auto 或正整数 (5+17k)` });
+        } else if ((n - 5) % 17 !== 0) {
+          warnings.push({ field: 'inputs', msg: `第 ${idx + 1} 段 overlap=${n} 不是 5+17k（如 5/22/39）` });
+        }
+      }
+    }
+  });
+  if (isEmpty(f.output)) {
+    errors.push({ field: 'output', msg: '请指定输出文件路径 (-o <out.mp4|out.png|out.safetensors>)' });
+  } else {
+    const o = String(f.output).trim();
+    if (o.includes('..')) errors.push({ field: 'output', msg: '输出路径不能包含 ..' });
+    if (!/\.(mp4|png|safetensors)$/i.test(o)) {
+      errors.push({ field: 'output', msg: '输出扩展名仅支持 .mp4 / .png / .safetensors' });
+    }
+  }
+  if (!isEmpty(f.overlap)) {
+    const ov = String(f.overlap).trim().toLowerCase();
+    if (ov !== 'auto') {
+      const n = num(ov);
+      if (!Number.isInteger(n) || n <= 0) {
+        errors.push({ field: 'overlap', msg: '全局 --overlap 需为 auto 或正整数 (5+17k)' });
+      } else if ((n - 5) % 17 !== 0) {
+        warnings.push({ field: 'overlap', msg: `全局 --overlap=${n} 建议为 5+17k（如 5/22/39）` });
+      }
+    }
+  }
+  if (!isEmpty(f.crf)) {
+    const c = num(f.crf);
+    if (!Number.isInteger(c) || c < 0 || c > 51) errors.push({ field: 'crf', msg: '--crf 必须为 0 ~ 51 的整数' });
+  }
+  if (!isEmpty(f.pixFmt) && !['yuv420p', 'yuv444p'].includes(String(f.pixFmt))) {
+    errors.push({ field: 'pixFmt', msg: '--pix-fmt 仅支持 yuv420p 或 yuv444p' });
+  }
+  if (!isEmpty(f.videoCodec) && !['libx264', 'h264_nvenc', 'auto'].includes(String(f.videoCodec))) {
+    errors.push({ field: 'videoCodec', msg: '--video-codec 仅支持 libx264 / h264_nvenc / auto' });
+  }
+  if (!isEmpty(f.vaeDecQuant) && !QUANT_PARTS['vae-video-dec'].includes(String(f.vaeDecQuant))) {
+    errors.push({ field: 'vaeDecQuant', msg: '不支持的视频 VAE 解码精度' });
+  }
+  return { errors, warnings };
+}
+
+function buildDecodeArgs(form) {
+  const f = form || {};
+  const args = [];
+  const inputs = Array.isArray(f.inputs) ? f.inputs.filter((it) => it && !isEmpty(it.path)) : [];
+  inputs.forEach((it, idx) => {
+    let spec = String(it.path).trim();
+    if (idx > 0 && !isEmpty(it.overlap)) {
+      spec += `:overlap=${String(it.overlap).trim()}`;
+    }
+    args.push(spec);
+  });
+  if (!isEmpty(f.output)) args.push('-o', String(f.output).trim());
+  if (!isEmpty(f.overlap)) args.push('--overlap', String(f.overlap).trim());
+  if (!isEmpty(f.crf) && num(f.crf) !== 16) args.push('--crf', String(Math.round(num(f.crf))));
+  if (!isEmpty(f.pixFmt) && String(f.pixFmt) !== 'yuv420p') args.push('--pix-fmt', String(f.pixFmt));
+  if (!isEmpty(f.videoCodec) && String(f.videoCodec) !== 'libx264') args.push('--video-codec', String(f.videoCodec));
+  if (!isEmpty(f.videoPreset)) args.push('--video-preset', String(f.videoPreset).trim());
+  if (!isEmpty(f.vramBudget) && String(f.vramBudget) !== 'auto') args.push('--vram-budget', String(f.vramBudget));
+  if (!isEmpty(f.ramBudget)) args.push('--ram-budget', String(f.ramBudget));
+  if (!isEmpty(f.spillDir)) args.push('--spill-dir', String(f.spillDir).trim());
+  if (!isEmpty(f.vaeDecQuant)) args.push('--quant', `vae-video-dec=${String(f.vaeDecQuant).trim()}`);
+  if (!isEmpty(f.models)) args.push('--models', String(f.models).trim());
+  if (!isEmpty(f.device) && num(f.device) !== 0) args.push('--device', String(Math.round(num(f.device))));
+  if (BOOL_TRUE(f.offline)) args.push('--offline');
+  return { args, pretty: prettyArgs(args) };
+}
+
+function validatePull(form) {
+  const errors = [];
+  const warnings = [];
+  const f = form || {};
+  const recipe = String(f.recipe || '').trim();
+  if (!recipe) {
+    errors.push({ field: 'recipe', msg: '请选择或输入配方名称（如 ref2va）' });
+  } else if (!/^[A-Za-z0-9._-]+$/.test(recipe)) {
+    errors.push({ field: 'recipe', msg: '配方名称仅允许字母、数字及 . _ -' });
+  }
+  if (!isEmpty(f.gpu)) {
+    const g = String(f.gpu).trim().toLowerCase();
+    if (g !== 'auto' && g !== 'off' && !/^sm_\d+$/.test(g)) {
+      errors.push({ field: 'gpu', msg: '--gpu 仅支持 auto / off / sm_<n>（如 sm_86、sm_89、sm_120）' });
+    }
+  }
+  if (f.quants && typeof f.quants === 'object') {
+    for (const [k, v] of Object.entries(f.quants)) {
+      if (isEmpty(v)) continue;
+      if (!/^[a-z0-9-]+$/i.test(k) || !/^[a-z0-9:._-]+$/i.test(String(v).trim())) {
+        errors.push({ field: 'quants', msg: `无效的 --quant 参数：${k}=${v}` });
+      }
+    }
+  }
+  if (!isEmpty(f.hfEndpoint)) {
+    const ep = String(f.hfEndpoint).trim();
+    if (!/^https?:\/\/[^\s]+$/i.test(ep)) {
+      errors.push({ field: 'hfEndpoint', msg: 'HF_ENDPOINT 需为 http:// 或 https:// 地址（如 https://hf-mirror.com）' });
+    }
+  }
+  return { errors, warnings };
+}
+
+function buildPullArgs(form) {
+  const f = form || {};
+  const args = [];
+  const recipe = String(f.recipe || '').trim();
+  if (recipe) args.push(recipe);
+  if (!isEmpty(f.models)) args.push('--models', String(f.models).trim());
+  if (!isEmpty(f.gpu) && String(f.gpu).trim().toLowerCase() !== 'off') {
+    args.push('--gpu', String(f.gpu).trim().toLowerCase());
+  }
+  if (f.quants && typeof f.quants === 'object') {
+    for (const [k, v] of Object.entries(f.quants)) {
+      if (isEmpty(v)) continue;
+      args.push('--quant', `${k}=${String(v).trim()}`);
+    }
+  }
+  if (BOOL_TRUE(f.offline)) args.push('--offline');
+  else args.push('--yes');
+  return { args, pretty: prettyArgs(args) };
+}
+
 module.exports = {
   buildArgs,
   validate,
@@ -982,6 +1303,10 @@ module.exports = {
   validateRefmod,
   buildQuantizeArgs,
   validateQuantize,
+  buildDecodeArgs,
+  validateDecode,
+  buildPullArgs,
+  validatePull,
   prettyArgs,
   tokenize,
   loraSpec,

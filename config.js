@@ -53,10 +53,7 @@ function defaultTelaHome() {
 function resolvePaths() {
   const userCfg = readUserConfig();
   const telaHome = userCfg.telaHome || process.env.TELA_HOME || defaultTelaHome();
-  const officialTelaBin = path.join(telaHome, 'bin', 'tela.exe');
-  const customTelaBin = userCfg.customTelaBin || process.env.TELA_CUSTOM_BIN || '';
-  const activeCore = userCfg.activeCore === 'custom' ? 'custom' : 'official';
-  const telaBin = (activeCore === 'custom' && customTelaBin) ? customTelaBin : officialTelaBin;
+  const telaBin = path.join(telaHome, 'bin', 'tela.exe');
   const uploadDir = userCfg.uploadsDir || process.env.TELA_WEB_UPLOADS || path.join(telaHome, 'uploads');
   const outputDir = userCfg.outputDir || process.env.TELA_OUTPUT_DIR || path.join(telaHome, 'output');
   const modelsDir = userCfg.modelsDir || process.env.COMFYUI_MODELS || '';
@@ -65,9 +62,8 @@ function resolvePaths() {
     uploadDir: userCfg.uploadsDir ? 'config' : process.env.TELA_WEB_UPLOADS ? 'env' : 'default',
     outputDir: userCfg.outputDir ? 'config' : process.env.TELA_OUTPUT_DIR ? 'env' : 'default',
     modelsDir: userCfg.modelsDir ? 'config' : process.env.COMFYUI_MODELS ? 'env' : 'default',
-    customTelaBin: userCfg.customTelaBin ? 'config' : process.env.TELA_CUSTOM_BIN ? 'env' : 'default',
   };
-  return { telaHome, telaBin, officialTelaBin, customTelaBin, activeCore, uploadDir, outputDir, modelsDir, userCfg, sources };
+  return { telaHome, telaBin, uploadDir, outputDir, modelsDir, userCfg, sources };
 }
 
 function ensureRuntimeDirs() {
@@ -88,16 +84,14 @@ function cleanPath(s) {
 function saveUserConfig(patch) {
   const cur = readUserConfig();
   const next = { ...cur };
-  for (const key of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir', 'customTelaBin']) {
+  delete next.customTelaBin;
+  delete next.activeCore;
+  for (const key of ['telaHome', 'modelsDir', 'outputDir', 'uploadsDir']) {
     if (patch && Object.prototype.hasOwnProperty.call(patch, key)) {
       const val = cleanPath(patch[key]);
       if (val) next[key] = val;
       else delete next[key];
     }
-  }
-  if (patch && Object.prototype.hasOwnProperty.call(patch, 'activeCore')) {
-    if (patch.activeCore === 'custom') next.activeCore = 'custom';
-    else delete next.activeCore;
   }
   atomicWriteFileSync(USER_CONFIG_FILE, JSON.stringify(next, null, 2), 'utf8');
   const dirErrors = ensureRuntimeDirs();
